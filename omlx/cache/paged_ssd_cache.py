@@ -427,6 +427,12 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
         if (signature := getattr(module, "_omlx_lora_signature", None))
     )
+    # Set by recurrent-depth loop sidecars: KV depends on sidecar weights and pass/LoopCD config.
+    revisions.update(
+        f"loop-{signature}"
+        for module in modules
+        if (signature := getattr(module, "_omlx_loop_signature", None))
+    )
     # DeepSeek V4.1 CED prefill stores approximate decoder states.
     if any(
         type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE

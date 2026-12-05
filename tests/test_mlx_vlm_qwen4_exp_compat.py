@@ -3031,3 +3031,325 @@ def test_ple_depthwise_conv_validation_mismatch_disables_kernel(_depthwise_conv_
     assert mx.array_equal(out, conv(x)).item()
     assert language._DEPTHWISE_CONV_STATE["enabled"] is False
     assert language._DEPTHWISE_CONV_STATE["validated"] is False
+
+
+def _loop_sidecar(dir_path, hc, d, core, passes, mixer_layers, zero_gate=True):
+    """Write a minimal loop_adapter_mlx sidecar (identity gates by default)."""
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    cs, ce = core
+    s = hc * d
+    w = {}
+    w["workspace_entry.norm_s.weight"] = mx.zeros((hc, d))
+    w["workspace_entry.norm_a.weight"] = mx.zeros((hc, d))
+    w["workspace_entry.entry_a_t"] = mx.array(
+        rng.normal(scale=0.02, size=(2 * s, 8)).astype(np.float32)
+    )
+    w["workspace_entry.entry_b_t"] = mx.array(
+        rng.normal(scale=0.02, size=(8, s)).astype(np.float32)
+    )
+    for layer in range(cs, ce):
+        w[f"mixer.{layer}.norm.weight"] = mx.zeros((hc, d))
+        w[f"mixer.{layer}.mix_a_t"] = mx.array(
+            rng.normal(scale=0.02, size=(s, 8)).astype(np.float32)
+        )
+        w[f"mixer.{layer}.mix_b_t"] = mx.array(
+            rng.normal(scale=0.02, size=(8, s)).astype(np.float32)
+        )
+    for p in range(passes):
+        gate = mx.zeros if zero_gate else mx.ones
+        w[f"pass.{p}.workspace_entry.gm"] = gate((hc, d))
+        w[f"pass.{p}.workspace_entry.gm_tanh"] = gate((hc, d))
+        w[f"pass.{p}.workspace_entry.gs_tanh"] = gate((hc, d))
+        for layer in mixer_layers:
+            w[f"pass.{p}.mixer.{layer}.gamma"] = gate((hc, d))
+            w[f"pass.{p}.mixer.{layer}.gamma_tanh"] = gate((hc, d))
+            one = mx.ones((hc, d)) if zero_gate else mx.zeros((hc, d))
+            w[f"pass.{p}.mixer.{layer}.one_plus_dkappa"] = one
+            w[f"pass.{p}.mixer.{layer}.one_plus_dkappa_tanh"] = one
+    meta = {
+        "format": "mlx_serve_looped_qwen4_exp_v1",
+        "num_passes": passes,
+        "core_start": cs,
+        "core_end": ce,
+        "hc_count": hc,
+        "hidden_size": d,
+        "mixer_layers": mixer_layers,
+        "mixer_source": "core_exit",
+        "s_hat_mode": "rms_match",
+        "delta_rms_match": True,
+        "loop_cd_omega": 0.0,
+    }
+    mx.save_safetensors(str(dir_path / "loop_adapter_mlx.safetensors"), w)
+    (dir_path / "loop_adapter_mlx.json").write_text(json.dumps(meta))
+
+
+def _loop_language_model():
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.config import ModelConfig, TextConfig
+    from mlx_vlm.models.qwen4_exp.language import LanguageModel
+
+    layer_types = ["linear_attention"] * 8
+    layer_types[3] = "full_attention"
+    layer_types[5] = "full_attention"
+    text = TextConfig(
+        model_type="qwen4_exp_text",
+        hidden_size=64,
+        num_hidden_layers=8,
+        num_attention_heads=4,
+        linear_num_value_heads=4,
+        linear_num_key_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        num_experts=8,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=32,
+        moe_intermediate_size=32,
+        rms_norm_eps=1e-6,
+        vocab_size=128,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        hc_count=4,
+        layer_types=layer_types,
+        ple_layer_ids=[],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=16,
+        indexer_compress_ratio=2,
+        mtp_num_hidden_layers=0,
+        tie_word_embeddings=True,
+        rope_parameters={
+            "rope_type": "default",
+            "mrope_section": [4, 3, 3],
+            "rope_theta": 10_000,
+            "partial_rotary_factor": 1.0,
+        },
+    )
+    model = LanguageModel(
+        text, ModelConfig(model_type="qwen4_exp", text_config=text, vision_config=None)
+    )
+    mx.eval(model.parameters())
+    return model
+
+
+def test_loop_runtime_detects_sidecar_pair(tmp_path):
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    language = qwen4_language
+
+    assert language.configure_loop_runtime(tmp_path) is None
+    _loop_sidecar(tmp_path, hc=4, d=64, core=(2, 6), passes=2, mixer_layers=[3, 5])
+    assert language.configure_loop_runtime(tmp_path) == tmp_path.resolve()
+    assert language.get_loop_adapter_path() == tmp_path.resolve()
+
+
+def test_looped_qwen4_exp_expands_layers_and_zero_gate_is_identity(tmp_path):
+    language = _loop_language_model()
+    trunk = language.model
+    ids = mx.array([[1, 2, 3, 4, 5]])
+
+    base = trunk(ids, cache=language.make_cache())
+    mx.eval(base)
+
+    _loop_sidecar(tmp_path, hc=4, d=64, core=(2, 6), passes=2, mixer_layers=[3, 5])
+    trunk.attach_loop(tmp_path)
+
+    # T=2 repeats the 4-layer core: 2 + 2*4 + 2 = 12 cache slots.
+    assert len(language.layers) == 12
+    caches = language.make_cache()
+    assert len(caches) == 12
+
+    looped = trunk(ids, cache=caches)
+    mx.eval(looped)
+    assert mx.array_equal(looped, base).item()
+
+
+def test_looped_qwen4_exp_rejects_layer_capture(tmp_path):
+    language = _loop_language_model()
+    trunk = language.model
+    ids = mx.array([[1, 2, 3]])
+
+    _loop_sidecar(tmp_path, hc=4, d=64, core=(2, 6), passes=2, mixer_layers=[3, 5])
+    trunk.attach_loop(tmp_path)
+    caches = language.make_cache()
+
+    with pytest.raises(ValueError, match="layer capture"):
+        trunk(ids, cache=caches, capture_layer_ids=[3])
+
+
+def _set_sidecar_loop_cd(dir_path, *, omega: float, ref: str) -> None:
+    meta_path = dir_path / "loop_adapter_mlx.json"
+    meta = json.loads(meta_path.read_text())
+    meta["loop_cd_omega"] = omega
+    meta["loop_cd_ref"] = ref
+    meta_path.write_text(json.dumps(meta))
+
+
+def test_looped_qwen4_exp_target_verify_row_exact_parity(tmp_path):
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    language = _loop_language_model()
+    trunk = language.model
+    _loop_sidecar(
+        tmp_path,
+        hc=4,
+        d=64,
+        core=(2, 6),
+        passes=3,
+        mixer_layers=[3, 5],
+        zero_gate=False,
+    )
+    trunk.attach_loop(tmp_path)
+
+    prompt = mx.array([[1, 2, 3, 4]])
+    window = mx.array([[5, 6, 7, 8]])
+
+    serial_caches = language.make_cache()
+    verify_caches = language.make_cache()
+    mx.eval(language(prompt, cache=serial_caches).logits)
+    mx.eval(language(prompt, cache=verify_caches).logits)
+
+    serial_logits = []
+    serial_hidden = []
+    for i in range(window.shape[1]):
+        step_out = language(
+            window[:, i : i + 1], cache=serial_caches, return_hidden=True
+        )
+        mx.eval(step_out.logits, step_out.hidden_states[0])
+        serial_logits.append(step_out.logits)
+        serial_hidden.append(step_out.hidden_states[0])
+    expected_logits = mx.concatenate(serial_logits, axis=1)
+    expected_hidden = mx.concatenate(serial_hidden, axis=1)
+
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        verify_out = language(window, cache=verify_caches, return_hidden=True)
+        mx.eval(verify_out.logits, verify_out.hidden_states[0])
+    finally:
+        set_verify_qmm_armed(False)
+
+    assert verify_out.gdn_states is not None
+    max_logit_diff = float(mx.max(mx.abs(verify_out.logits - expected_logits)).item())
+    max_hidden_diff = float(
+        mx.max(mx.abs(verify_out.hidden_states[0] - expected_hidden)).item()
+    )
+    assert max_logit_diff < 1e-4, f"max_logit_diff={max_logit_diff}"
+    assert max_hidden_diff < 1e-4, f"max_hidden_diff={max_hidden_diff}"
+
+
+def test_looped_qwen4_exp_speculative_partial_accept_rollback(tmp_path):
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    language = _loop_language_model()
+    trunk = language.model
+    _loop_sidecar(
+        tmp_path,
+        hc=4,
+        d=64,
+        core=(2, 6),
+        passes=3,
+        mixer_layers=[3, 5],
+        zero_gate=False,
+    )
+    trunk.attach_loop(tmp_path)
+
+    prompt = mx.array([[1, 2, 3, 4]])
+    verify_window = mx.array([[5, 6, 99, 100]])
+    next_tok = mx.array([[11]])
+
+    oracle_caches = language.make_cache()
+    spec_caches = language.make_cache()
+    mx.eval(language(prompt, cache=oracle_caches).logits)
+    mx.eval(language(prompt, cache=spec_caches).logits)
+
+    # Oracle path: clean decode of accepted prefix [5, 6] then [11]
+    for tok in (5, 6):
+        mx.eval(language(mx.array([[tok]]), cache=oracle_caches).logits)
+    oracle_next = language(next_tok, cache=oracle_caches).logits
+    mx.eval(oracle_next)
+
+    # Speculative path: verify [5, 6, 99, 100], accept 1 draft (keep [5, 6]),
+    # roll back [99, 100] across all 16 looped cache slots, then decode [11].
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        verify_out = language(verify_window, cache=spec_caches, return_hidden=True)
+        mx.eval(verify_out.logits)
+    finally:
+        set_verify_qmm_armed(False)
+
+    language.rollback_speculative_cache(
+        spec_caches, verify_out.gdn_states, accepted=1, block_size=4
+    )
+    spec_next = language(next_tok, cache=spec_caches).logits
+    mx.eval(spec_next)
+
+    max_diff = float(mx.max(mx.abs(spec_next - oracle_next)).item())
+    assert max_diff < 1e-4, f"rollback drift max_diff={max_diff}"
+
+
+def test_looped_qwen4_exp_loop_cd_prev_active_at_t3(tmp_path):
+    language = _loop_language_model()
+    trunk = language.model
+    ids = mx.array([[1, 2, 3, 4]])
+
+    _loop_sidecar(
+        tmp_path,
+        hc=4,
+        d=64,
+        core=(2, 6),
+        passes=3,
+        mixer_layers=[3, 5],
+        zero_gate=False,
+    )
+    trunk.attach_loop(tmp_path)
+    base = trunk(ids, cache=language.make_cache())
+    mx.eval(base)
+
+    _set_sidecar_loop_cd(tmp_path, omega=0.25, ref="prev")
+    trunk.attach_loop(tmp_path)
+    extrap = trunk(ids, cache=language.make_cache())
+    mx.eval(extrap)
+
+    diff = float(mx.max(mx.abs(extrap - base)).item())
+    assert diff > 1e-5, f"loop_cd_ref='prev' had no effect (diff={diff})"
+
+
+def test_looped_qwen4_exp_cache_revision_and_prefill_profile(tmp_path):
+    from omlx.cache.paged_ssd_cache import numerics_revision_for_model
+    from omlx.memory_monitor import make_prefill_memory_profile
+
+    language = _loop_language_model()
+    trunk = language.model
+
+    rev_stock = numerics_revision_for_model(language)
+    assert rev_stock is None or "loop-" not in rev_stock
+
+    _loop_sidecar(
+        tmp_path,
+        hc=4,
+        d=64,
+        core=(2, 6),
+        passes=3,
+        mixer_layers=[3, 5],
+        zero_gate=False,
+    )
+    trunk.attach_loop(tmp_path)
+    rev_t3 = numerics_revision_for_model(language)
+    assert rev_t3 is not None and f"loop-{trunk.loop.signature}" in rev_t3
+
+    _set_sidecar_loop_cd(tmp_path, omega=0.15, ref="first")
+    trunk.attach_loop(tmp_path)
+    rev_t3_cd = numerics_revision_for_model(language)
+    assert rev_t3_cd != rev_t3
+
+    profile_stock = make_prefill_memory_profile(
+        language.args, compute_dtype_size=2.0
+    )
+    profile_looped = make_prefill_memory_profile(
+        language.args, compute_dtype_size=2.0, caches=language.make_cache()
+    )
+    assert profile_stock is not None and profile_looped is not None
+    assert profile_stock.qsa_layers == 2
+    assert profile_looped.qsa_layers == 6

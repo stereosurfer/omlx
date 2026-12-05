@@ -1698,6 +1698,7 @@ def _make_qwen4_exp_prefill_memory_profile(
     config: Any,
     *,
     compute_dtype_size: float,
+    caches: Sequence[Any] | None = None,
 ) -> PrefillMemoryProfile | None:
     num_layers = _cfg_get(config, "num_hidden_layers")
     num_attention_heads = _cfg_get(config, "num_attention_heads")
@@ -1721,12 +1722,21 @@ def _make_qwen4_exp_prefill_memory_profile(
         return None
     if not isinstance(compute_dtype_size, (int, float)) or compute_dtype_size <= 0:
         return None
-    layer_types = _cfg_get(config, "layer_types") or ()
-    qsa_layers = sum(
-        1
-        for kind in layer_types
-        if kind in {"qwen_sparse_attention", "full_attention"}
-    )
+    qsa_layers = 0
+    if caches:
+        qsa_layers = sum(
+            1
+            for cache in caches
+            if type(cache).__name__
+            in {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
+        )
+    if qsa_layers <= 0:
+        layer_types = _cfg_get(config, "layer_types") or ()
+        qsa_layers = sum(
+            1
+            for kind in layer_types
+            if kind in {"qwen_sparse_attention", "full_attention"}
+        )
     if qsa_layers <= 0:
         interval = _cfg_get(config, "full_attention_interval") or 4
         if not _pos_int(interval):
@@ -1967,6 +1977,7 @@ def make_prefill_memory_profile(
     *,
     compute_dtype_size: float,
     wsdpa_dtype_supported: bool = False,
+    caches: Sequence[Any] | None = None,
 ) -> PrefillMemoryProfile | None:
     """Build a model-specific prefill strategy when the uniform formulas fail."""
     model_type = str(_cfg_get(config, "model_type", "") or "")
@@ -1974,7 +1985,7 @@ def make_prefill_memory_profile(
         return _Ernie55PrefillMemoryProfile(config, float(compute_dtype_size))
     if is_qwen4_exp_model_type(model_type):
         return _make_qwen4_exp_prefill_memory_profile(
-            config, compute_dtype_size=compute_dtype_size
+            config, compute_dtype_size=compute_dtype_size, caches=caches
         )
     if model_type.startswith("glm5_next"):
         return _make_glm5_next_prefill_memory_profile(
