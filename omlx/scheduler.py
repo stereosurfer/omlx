@@ -17730,6 +17730,7 @@ class Scheduler:
                     compute_dtype_size=base_dtype_size,
                     wsdpa_dtype_supported=_dtype_matches(model_dtype, mx.bfloat16),
                     kv_dtype_size=qsa_kv_dtype_size,
+                    caches=cache_list_for_tq,
                 )
                 if make_prefill_memory_profile is not None
                 else None
