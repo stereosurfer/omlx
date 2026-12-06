@@ -9,6 +9,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -646,6 +647,8 @@ class ModelSettings:
 
     loopcd_enabled: bool = False
     loopcd_skip_thinking: bool = False
+    loop_cd_omega: Optional[float] = None
+    loop_cd_ref: Optional[str] = None
 
     # Model management flags
     is_pinned: bool = False
@@ -749,6 +752,17 @@ class ModelSettings:
                     f"A LoRA adapter cannot be combined with {conflict}; "
                     "turn it off or remove the adapter"
                 )
+        if self.loop_cd_omega is not None:
+            if (
+                isinstance(self.loop_cd_omega, bool)
+                or not isinstance(self.loop_cd_omega, (int, float))
+                or not math.isfinite(float(self.loop_cd_omega))
+                or not (0.0 <= float(self.loop_cd_omega) <= 4.0)
+            ):
+                raise ValueError("loop_cd_omega must be a finite number in [0.0, 4.0]")
+            self.loop_cd_omega = float(self.loop_cd_omega)
+        if self.loop_cd_ref is not None and self.loop_cd_ref not in ("first", "prev"):
+            raise ValueError("loop_cd_ref must be 'first' or 'prev'")
 
     def to_dict(self) -> dict:
         """Convert to dictionary, excluding None values.

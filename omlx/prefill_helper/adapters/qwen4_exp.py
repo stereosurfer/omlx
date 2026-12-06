@@ -246,6 +246,13 @@ class Qwen4ExpAdapter(StageAdapter):
     model_types = ("qwen4_exp", "qwen4_moe")
     contract = 1
 
+    def serves(self, engine_type: str | None, model_path: str | Path | None) -> bool:
+        if model_path is not None:
+            model_dir = Path(model_path).expanduser()
+            if (model_dir / "loop_adapter_mlx.json").is_file():
+                return False
+        return super().serves(engine_type, model_path)
+
     def layer_count(self, lm: Any) -> int:
         return len(_layers(lm))
 

@@ -1522,6 +1522,8 @@ class EnginePool:
         add("loopcd_enabled", loopcd_active)
         if loopcd_active:
             add("loopcd_skip_thinking", data.get("loopcd_skip_thinking", False))
+        add("loop_cd_omega", data.get("loop_cd_omega"))
+        add("loop_cd_ref", data.get("loop_cd_ref"))
 
         return tuple(signature)
 

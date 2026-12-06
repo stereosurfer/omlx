@@ -4846,6 +4846,7 @@ class Scheduler:
                     self._apply_turboquant_kv_empty(cache)
                 else:
                     self._apply_turboquant_kv_convert(cache)
+            self._stamp_loop_cd_thinking(cache, request)
             return cache, tokens
 
         interrupt_batch_timing(getattr(self, "batch_generator", None))
@@ -4864,6 +4865,7 @@ class Scheduler:
             self, prompt_cache, n_tokens - 1, request.request_id
         )
         Scheduler._prepare_affine_prefill_cache(self, prompt_cache)
+        self._stamp_loop_cd_thinking(prompt_cache, request)
 
         # Clear stale mRoPE position state for text-only requests.
         if vlm_embeds is None and hasattr(self.model, "clear_vlm_position_state"):
@@ -4878,6 +4880,7 @@ class Scheduler:
             and _prompt_cache_needs_snapshots(prompt_cache)
             # Unsupported layouts never store snapshots; keep full prefill chunks.
             and not self._model_has_unreconstructible_cache()
+            and not getattr(request, "skip_cache_store", False)
         )
         if getattr(request, "benchmark_trace", False):
             request.benchmark_boundary_enabled = boundary_enabled
@@ -7338,6 +7341,7 @@ class Scheduler:
             self, prompt_cache, len(tokens) - 1, request.request_id
         )
         Scheduler._prepare_affine_prefill_cache(self, prompt_cache)
+        self._stamp_loop_cd_thinking(prompt_cache, request)
 
         block_size = self.config.paged_cache_block_size
         boundary_enabled = (
@@ -7346,6 +7350,7 @@ class Scheduler:
             and _prompt_cache_needs_snapshots(prompt_cache)
             # Unsupported layouts never store snapshots; keep full prefill chunks.
             and not self._model_has_unreconstructible_cache()
+            and not getattr(request, "skip_cache_store", False)
         )
         if getattr(request, "benchmark_trace", False):
             request.benchmark_boundary_enabled = boundary_enabled
@@ -8225,6 +8230,7 @@ class Scheduler:
                 return
 
         self._finalize_chunked_prefill_cache_for_insert(request, state.cache)
+        self._stamp_loop_cd_thinking(state.cache, request)
 
         per_row_lps = state.per_row_lps if state.per_row_lps is not None else []
         # insert() merges the prompt cache into the batch KV caches with lazy
@@ -11748,8 +11754,44 @@ class Scheduler:
         self._unreconstructible_cache_model = result
         return result
 
+    def _get_model_loop_adapter(self) -> Any:
+        model = getattr(self, "model", None)
+        if model is None:
+            return None
+        lang = getattr(model, "_language_model", None) or getattr(
+            model, "language_model", model
+        )
+        trunk = getattr(lang, "model", None)
+        return getattr(trunk, "loop", None)
+
+    def _model_loop_cd_active(self) -> bool:
+        loop = self._get_model_loop_adapter()
+        return (
+            loop is not None
+            and float(getattr(loop, "loop_cd_omega", 0.0)) != 0.0
+            and int(getattr(loop, "num_passes", 1)) >= 2
+        )
+
+    def _stamp_loop_cd_thinking(
+        self, prompt_cache: list[Any] | None, request: Request
+    ) -> None:
+        if not prompt_cache or not self._model_loop_cd_active():
+            return
+        thinking = bool(getattr(request, "needs_think_prefix", False))
+        for cache_obj in prompt_cache:
+            if cache_obj is not None and hasattr(cache_obj, "_loop_cd_thinking"):
+                cache_obj._loop_cd_thinking = thinking
+
+    def _request_bypasses_prefix_cache_for_loop_cd(self, request: Request) -> bool:
+        return self._model_loop_cd_active() and not bool(
+            getattr(request, "needs_think_prefix", False)
+        )
+
     def _prepare_prefix_cache_for_request(self, request: Request) -> None:
         if request.request_id in self._prefix_cache_prepared:
+            return
+        if self._request_bypasses_prefix_cache_for_loop_cd(request):
+            self._prefix_cache_prepared.add(request.request_id)
             return
 
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
@@ -14154,6 +14196,17 @@ class Scheduler:
                 self.waiting.appendleft(request)
                 break
 
+            # Detect open <think> prefix before prefix-cache lookup so non-thinking
+            # requests under active LoopCD-Hidden bypass shared prefix-cache state.
+            if _requeue_row_state(request) is None and not getattr(
+                request, "_think_prefix_checked", False
+            ):
+                if self._detect_needs_think_prefix(request):
+                    request.needs_think_prefix = True
+                request._think_prefix_checked = True
+                if self._request_bypasses_prefix_cache_for_loop_cd(request):
+                    request.skip_cache_store = True
+
             # Prefix cache reconstruction must run on the per-engine stream.
             # The reconstruct chain (mx.concatenate in prefix_cache /
             # type_handlers, exact-hit trim) otherwise binds its lazy ops to
@@ -14261,8 +14314,10 @@ class Scheduler:
                 # Check if prompt ends with <think> token for reasoning models.
                 # Must happen before _build_sampler_and_processors so the
                 # thinking budget processor can check needs_think_prefix.
-                if self._detect_needs_think_prefix(request):
-                    request.needs_think_prefix = True
+                if not getattr(request, "_think_prefix_checked", False):
+                    if self._detect_needs_think_prefix(request):
+                        request.needs_think_prefix = True
+                    request._think_prefix_checked = True
 
                 # Per-request sampler/logits processors to avoid BatchGenerator recreation.
                 sampler, logits_processors = self._build_sampler_and_processors(
@@ -14818,6 +14873,15 @@ class Scheduler:
             # lazy ops; keep them on the engine stream so the next decode
             # step's eval graph stays single-stream (#2235, see
             # _remove_uid_from_active_batch).
+            if self._model_loop_cd_active():
+                if cache_to_use is None:
+                    cache_to_use = make_prompt_cache(self.model)
+                    if self._turboquant_kv_bits is not None and self._turboquant_eligible(
+                        cache_to_use
+                    ):
+                        self._apply_turboquant_kv_empty(cache_to_use)
+                self._stamp_loop_cd_thinking(cache_to_use, request)
+
             with mx.stream(self._stream):
                 uids = self.batch_generator.insert(
                     [tokens_to_process],

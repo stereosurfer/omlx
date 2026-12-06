@@ -1032,6 +1032,16 @@ def maybe_apply_pre_load_patches(
                 else "resident" if model_settings is not None else None
             ),
             mtp_enabled=mtp_active,
+            loop_cd_omega=(
+                getattr(model_settings, "loop_cd_omega", None)
+                if model_settings is not None
+                else None
+            ),
+            loop_cd_ref=(
+                getattr(model_settings, "loop_cd_ref", None)
+                if model_settings is not None
+                else None
+            ),
         )
 
     if for_vlm and model_type == "glm5_next":

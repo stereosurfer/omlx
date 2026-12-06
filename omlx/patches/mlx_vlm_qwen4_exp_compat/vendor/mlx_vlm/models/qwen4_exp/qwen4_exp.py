@@ -17,6 +17,7 @@ from .language import (
     fuse_hyper_connection_projections,
     fuse_resident_ple_embeddings,
     get_loop_adapter_path,
+    get_loop_cd_overrides,
     get_mtp_runtime,
     get_ple_runtime_mode,
 )
@@ -43,7 +44,7 @@ _MLX_LM_PREFIXES = (
 )
 _MLX_LM_NGRAM_TABLE_RE = re.compile(r"\.ngram_embedding\.(\d+)\.")
 _PLE_ID_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
-_LOOP_TENSOR_RE = re.compile(r"^(workspace_entry|mixer|pass)\.")
+_LOOP_TENSOR_RE = re.compile(r"^(workspace_entry|mixer|pass|coda|dflash_bridges)\.")
 _RMSNORM_CENTER_ANCHOR_RE = re.compile(
     r"^language_model\.model\.layers\.\d+"
     r"\.attn_hyper_connection\.hc_norm\.weight$"
@@ -356,13 +357,19 @@ class Model(Qwen3_5Model):
         result = super().load_weights(weights, strict=strict)
         loop_dir = get_loop_adapter_path()
         if loop_dir is not None:
-            self.language_model.model.attach_loop(loop_dir)
+            cd_omega, cd_ref = get_loop_cd_overrides()
+            self.language_model.model.attach_loop(
+                loop_dir, loop_cd_omega=cd_omega, loop_cd_ref=cd_ref
+            )
+            loop = self.language_model.model.loop
             logger.info(
-                "Attached Qwen4-Exp loop sidecar from %s (T=%d, core %d-%d)",
+                "Attached Qwen4-Exp loop sidecar from %s (T=%d, core %d-%d, omega=%.3f, ref=%s)",
                 loop_dir,
-                self.language_model.model.loop.num_passes,
-                self.language_model.model.loop.core_start,
-                self.language_model.model.loop.core_end,
+                loop.num_passes,
+                loop.core_start,
+                loop.core_end,
+                loop.loop_cd_omega,
+                loop.loop_cd_ref,
             )
         mtp_enabled = get_mtp_runtime().enabled
         hybrid = 0 if mtp_enabled else fuse_hyper_connection_projections(self)

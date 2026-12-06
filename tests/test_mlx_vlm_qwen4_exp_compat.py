@@ -3085,7 +3085,7 @@ def _loop_sidecar(dir_path, hc, d, core, passes, mixer_layers, zero_gate=True):
     (dir_path / "loop_adapter_mlx.json").write_text(json.dumps(meta))
 
 
-def _loop_language_model():
+def _loop_language_model(*, head_dim: int | None = None):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.config import ModelConfig, TextConfig
     from mlx_vlm.models.qwen4_exp.language import LanguageModel
@@ -3093,6 +3093,16 @@ def _loop_language_model():
     layer_types = ["linear_attention"] * 8
     layer_types[3] = "full_attention"
     layer_types[5] = "full_attention"
+    extra_kw = {}
+    if head_dim is not None:
+        extra_kw["head_dim"] = head_dim
+        half = head_dim // 2
+        m0 = half // 3 + (half % 3)
+        m1 = half // 3
+        m2 = half - m0 - m1
+        mrope_section = [m0, m1, m2]
+    else:
+        mrope_section = [4, 3, 3]
     text = TextConfig(
         model_type="qwen4_exp_text",
         hidden_size=64,
@@ -3123,10 +3133,11 @@ def _loop_language_model():
         tie_word_embeddings=True,
         rope_parameters={
             "rope_type": "default",
-            "mrope_section": [4, 3, 3],
+            "mrope_section": mrope_section,
             "rope_theta": 10_000,
             "partial_rotary_factor": 1.0,
         },
+        **extra_kw,
     )
     model = LanguageModel(
         text, ModelConfig(model_type="qwen4_exp", text_config=text, vision_config=None)
@@ -3353,3 +3364,336 @@ def test_looped_qwen4_exp_cache_revision_and_prefill_profile(tmp_path):
     assert profile_stock is not None and profile_looped is not None
     assert profile_stock.qsa_layers == 2
     assert profile_looped.qsa_layers == 6
+
+
+@pytest.mark.parametrize("cd_ref", ["first", "prev"])
+@pytest.mark.parametrize("rms_mode", ["per_stream", "global"])
+def test_looped_qwen4_exp_loop_cd_row_exact_verify_parity(tmp_path, cd_ref, rms_mode):
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    language = _loop_language_model()
+    trunk = language.model
+    _loop_sidecar(
+        tmp_path,
+        hc=4,
+        d=64,
+        core=(2, 6),
+        passes=3,
+        mixer_layers=[3, 5],
+        zero_gate=False,
+    )
+    meta_path = tmp_path / "loop_adapter_mlx.json"
+    meta = json.loads(meta_path.read_text())
+    meta["loop_cd_omega"] = 0.15
+    meta["loop_cd_ref"] = cd_ref
+    meta["loop_cd_rms_mode"] = rms_mode
+    meta["loop_cd_rms_match"] = True
+    meta_path.write_text(json.dumps(meta))
+    trunk.attach_loop(tmp_path)
+
+    prompt = mx.array([[1, 2, 3, 4]])
+    window = mx.array([[5, 6, 7, 8]])
+
+    serial_caches = language.make_cache()
+    verify_caches = language.make_cache()
+    mx.eval(language(prompt, cache=serial_caches).logits)
+    mx.eval(language(prompt, cache=verify_caches).logits)
+
+    serial_logits = []
+    serial_hidden = []
+    for i in range(window.shape[1]):
+        step_out = language(
+            window[:, i : i + 1], cache=serial_caches, return_hidden=True
+        )
+        mx.eval(step_out.logits, step_out.hidden_states[0])
+        serial_logits.append(step_out.logits)
+        serial_hidden.append(step_out.hidden_states[0])
+    expected_logits = mx.concatenate(serial_logits, axis=1)
+    expected_hidden = mx.concatenate(serial_hidden, axis=1)
+
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        verify_out = language(window, cache=verify_caches, return_hidden=True)
+        mx.eval(verify_out.logits, verify_out.hidden_states[0])
+    finally:
+        set_verify_qmm_armed(False)
+
+    max_logit_diff = float(mx.max(mx.abs(verify_out.logits - expected_logits)).item())
+    max_hidden_diff = float(
+        mx.max(mx.abs(verify_out.hidden_states[0] - expected_hidden)).item()
+    )
+    assert max_logit_diff < 1e-4, f"max_logit_diff={max_logit_diff}"
+    assert max_hidden_diff < 1e-4, f"max_hidden_diff={max_hidden_diff}"
+
+
+def test_looped_qwen4_exp_loop_cd_thinking_mask_gating_and_mixed_batch(tmp_path):
+    from mlx_vlm.models.cache import ArraysCache
+
+    language = _loop_language_model()
+    trunk = language.model
+    ids = mx.array([[1, 2, 3, 4]])
+
+    _loop_sidecar(
+        tmp_path,
+        hc=4,
+        d=64,
+        core=(2, 6),
+        passes=3,
+        mixer_layers=[3, 5],
+        zero_gate=False,
+    )
+    trunk.attach_loop(tmp_path)
+    out_omega0 = trunk(ids, cache=language.make_cache())
+    mx.eval(out_omega0)
+
+    _set_sidecar_loop_cd(tmp_path, omega=0.15, ref="first")
+    trunk.attach_loop(tmp_path)
+    out_omega15 = trunk(ids, cache=language.make_cache())
+    mx.eval(out_omega15)
+    assert float(mx.max(mx.abs(out_omega15 - out_omega0)).item()) > 1e-5
+
+    # Explicit thinking_mask=False matches omega=0 bitwise.
+    out_kw_false = trunk(ids, cache=language.make_cache(), thinking_mask=False)
+    mx.eval(out_kw_false)
+    assert mx.array_equal(out_kw_false, out_omega0).item()
+
+    # Cache-carried _loop_cd_thinking=False matches omega=0 bitwise.
+    c_direct = language.make_cache()
+    for c in c_direct:
+        if hasattr(c, "_loop_cd_thinking"):
+            c._loop_cd_thinking = False
+    out_cache_false = trunk(ids, cache=c_direct)
+    mx.eval(out_cache_false)
+    assert mx.array_equal(out_cache_false, out_omega0).item()
+
+    # Mixed B=2 batch: row 0 thinking=True, row 1 thinking=False.
+    c0 = language.make_cache()
+    c1 = language.make_cache()
+    for c in c0:
+        if hasattr(c, "_loop_cd_thinking"):
+            c._loop_cd_thinking = True
+    for c in c1:
+        if hasattr(c, "_loop_cd_thinking"):
+            c._loop_cd_thinking = False
+    mixed_caches = []
+    for a, b in zip(c0, c1):
+        if isinstance(a, ArraysCache):
+            joined = ArraysCache(len(a.cache))
+            joined.extend(a)
+            joined.extend(b)
+            mixed_caches.append(joined)
+        else:
+            mixed_caches.append(a.merge([a, b]))
+    out_mixed = trunk(mx.concatenate([ids, ids], axis=0), cache=mixed_caches)
+    mx.eval(out_mixed)
+    assert mx.array_equal(out_mixed[:1], out_omega15).item()
+    assert mx.array_equal(out_mixed[1:2], out_omega0).item()
+
+    # Verify _loop_cd_thinking survives cache transitions (to_batch, to_quantized,
+    # merge, extend, filter, extract) on QSAKVCache & QSAQuantizedKVCache.
+    def _seed_qsa(c, n=2):
+        c.update_and_fetch(
+            mx.random.normal((1, 2, n, 64)).astype(mx.bfloat16),
+            mx.random.normal((1, 2, n, 64)).astype(mx.bfloat16),
+        )
+        c.update_indexer(
+            mx.random.normal((1, n, 16)).astype(mx.bfloat16),
+            mx.arange(n, dtype=mx.int32)[None],
+        )
+
+    qa = qwen4_language.QSAKVCache()
+    _seed_qsa(qa)
+    qa._loop_cd_thinking = True
+    qb = qwen4_language.QSAKVCache()
+    _seed_qsa(qb)
+    qb._loop_cd_thinking = False
+    assert qa.extract(0)._loop_cd_thinking is True
+    q_quant = qa.to_quantized(group_size=64, bits=4)
+    assert q_quant._loop_cd_thinking is True
+    assert q_quant.extract(0)._loop_cd_thinking is True
+    ba = qa.to_batch([0])
+    bb = qb.to_batch([0])
+    assert ba._loop_cd_thinking == [True]
+    ba.extend(bb)
+    assert ba._loop_cd_thinking == [True, False]
+    assert ba.extract(1)._loop_cd_thinking is False
+    ba.filter([1])
+    assert ba._loop_cd_thinking == [False]
+    merged_qsa = qwen4_language.QSAKVCache.merge([qa, qb])
+    assert merged_qsa._loop_cd_thinking == [True, False]
+    bqa = q_quant.to_batch([0])
+    bqb = qb.to_quantized(group_size=64, bits=4).to_batch([0])
+    assert bqa._loop_cd_thinking == [True]
+    bqa.extend(bqb)
+    assert bqa._loop_cd_thinking == [True, False]
+    assert bqa.extract(0)._loop_cd_thinking is True
+    assert bqa.extract(1)._loop_cd_thinking is False
+    bqa.filter([1, 0])
+    assert bqa._loop_cd_thinking == [False, True]
+
+
+def test_looped_qwen4_exp_loop_cd_runtime_override_and_cache_revision(tmp_path):
+    from omlx.cache.paged_ssd_cache import numerics_revision_for_model
+    from omlx.model_settings import ModelSettings
+
+    language = _loop_language_model()
+    trunk = language.model
+    _loop_sidecar(
+        tmp_path,
+        hc=4,
+        d=64,
+        core=(2, 6),
+        passes=3,
+        mixer_layers=[3, 5],
+        zero_gate=False,
+    )
+    json_before = (tmp_path / "loop_adapter_mlx.json").read_text()
+    try:
+        assert qwen4_language.configure_loop_runtime(
+            tmp_path, loop_cd_omega=0.15, loop_cd_ref="first"
+        ) == tmp_path.resolve()
+        omega_ov, ref_ov = qwen4_language.get_loop_cd_overrides()
+        assert omega_ov == 0.15 and ref_ov == "first"
+
+        trunk.attach_loop(tmp_path)
+        rev_base = numerics_revision_for_model(language)
+        trunk.attach_loop(tmp_path, loop_cd_omega=omega_ov, loop_cd_ref=ref_ov)
+        rev_ov = numerics_revision_for_model(language)
+        assert trunk.loop.loop_cd_omega == 0.15
+        assert trunk.loop.loop_cd_ref == "first"
+        assert rev_ov != rev_base
+        assert (tmp_path / "loop_adapter_mlx.json").read_text() == json_before
+    finally:
+        qwen4_language.configure_loop_runtime(tmp_path / "_missing_")
+
+    ms = ModelSettings(loop_cd_omega=0.15, loop_cd_ref="first")
+    assert ms.loop_cd_omega == 0.15 and ms.loop_cd_ref == "first"
+    for bad in (-0.1, 4.5, float("nan"), True):
+        with pytest.raises(ValueError):
+            ModelSettings(loop_cd_omega=bad)
+    with pytest.raises(ValueError):
+        ModelSettings(loop_cd_ref="last")
+
+
+def test_looped_qwen4_exp_affine4_kv_with_mtp_verify_and_rollback(tmp_path):
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    language = _loop_language_model(head_dim=64)
+    trunk = language.model
+    _loop_sidecar(
+        tmp_path,
+        hc=4,
+        d=64,
+        core=(2, 6),
+        passes=3,
+        mixer_layers=[3, 5],
+        zero_gate=False,
+    )
+    _set_sidecar_loop_cd(tmp_path, omega=0.15, ref="first")
+    trunk.attach_loop(tmp_path)
+
+    def _quantize_qsa(caches):
+        out = []
+        for idx, c in enumerate(caches):
+            if isinstance(c, qwen4_language.QSAKVCache) and idx < len(caches) - 1:
+                out.append(c.to_quantized(group_size=64, bits=4))
+            else:
+                out.append(c)
+        return out
+
+    prompt = mx.array([[1, 2, 3, 4]])
+    verify_window = mx.array([[5, 6, 99, 100]])
+    next_tok = mx.array([[11]])
+
+    oracle_caches = _quantize_qsa(language.make_cache())
+    spec_caches = _quantize_qsa(language.make_cache())
+    mx.eval(language(prompt, cache=oracle_caches).logits)
+    mx.eval(language(prompt, cache=spec_caches).logits)
+
+    for tok in (5, 6):
+        mx.eval(language(mx.array([[tok]]), cache=oracle_caches).logits)
+    oracle_next = language(next_tok, cache=oracle_caches).logits
+    mx.eval(oracle_next)
+
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        verify_out = language(verify_window, cache=spec_caches, return_hidden=True)
+        mx.eval(verify_out.logits)
+    finally:
+        set_verify_qmm_armed(False)
+
+    language.rollback_speculative_cache(
+        spec_caches, verify_out.gdn_states, accepted=1, block_size=4
+    )
+    spec_next = language(next_tok, cache=spec_caches).logits
+    mx.eval(spec_next)
+    assert float(mx.max(mx.abs(spec_next - oracle_next)).item()) < 1e-4
+
+    # B=2 BatchQSAQuantizedKVCache ragged speculative rollback.
+    b_left = _quantize_qsa(language.make_cache())
+    b_right = _quantize_qsa(language.make_cache())
+    mx.eval(language(prompt, cache=b_left).logits)
+    mx.eval(language(prompt, cache=b_right).logits)
+    batch_caches = []
+    for ca, cb in zip(b_left, b_right):
+        if hasattr(ca, "merge"):
+            batch_caches.append(ca.merge([ca, cb]))
+        else:
+            ca.extend(cb)
+            batch_caches.append(ca)
+    batch_window = mx.concatenate([verify_window, verify_window], axis=0)
+    b_out = language(batch_window, cache=batch_caches, return_hidden=True)
+    mx.eval(b_out.logits)
+    language.rollback_speculative_cache(
+        batch_caches, b_out.gdn_states, accepted=[1, 2], block_size=4
+    )
+    b_next = language(mx.concatenate([next_tok, next_tok], axis=0), cache=batch_caches).logits
+    mx.eval(b_next)
+    assert b_next.shape[0] == 2
+
+
+def test_looped_qwen4_exp_prefill_profile_counts_batch_qsa_quantized_and_helper_declines_loop(
+    tmp_path,
+):
+    from omlx.memory_monitor import make_prefill_memory_profile
+    from omlx.prefill_helper.adapters.qwen4_exp import Qwen4ExpAdapter
+
+    language = _loop_language_model()
+    batch_qsa = qwen4_language.BatchQSAQuantizedKVCache([0], group_size=64, bits=4)
+    profile = make_prefill_memory_profile(
+        language.args,
+        compute_dtype_size=2.0,
+        caches=[batch_qsa] * 6,
+    )
+    assert profile is not None
+    assert profile.qsa_layers == 6
+
+    adapter = Qwen4ExpAdapter()
+    assert adapter.serves("vlm", str(tmp_path)) is True
+    (tmp_path / "loop_adapter_mlx.json").write_text("{}")
+    assert adapter.serves("vlm", str(tmp_path)) is False
+
+
+def test_scheduler_loop_cd_prefix_cache_bypass_and_think_stamp():
+    from omlx.scheduler import Scheduler
+
+    sched = Scheduler.__new__(Scheduler)
+    loop_off = SimpleNamespace(loop_cd_omega=0.0, num_passes=3)
+    loop_on = SimpleNamespace(loop_cd_omega=0.15, num_passes=3)
+    sched.model = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(loop=loop_off)))
+    assert sched._model_loop_cd_active() is False
+
+    sched.model.language_model.model.loop = loop_on
+    assert sched._model_loop_cd_active() is True
+
+    req_think = SimpleNamespace(needs_think_prefix=True)
+    req_direct = SimpleNamespace(needs_think_prefix=False)
+    assert sched._request_bypasses_prefix_cache_for_loop_cd(req_think) is False
+    assert sched._request_bypasses_prefix_cache_for_loop_cd(req_direct) is True
+
+    c_qsa = qwen4_language.QSAKVCache()
+    sched._stamp_loop_cd_thinking([c_qsa], req_direct)
+    assert c_qsa._loop_cd_thinking is False
+    sched._stamp_loop_cd_thinking([c_qsa], req_think)
+    assert c_qsa._loop_cd_thinking is True
+

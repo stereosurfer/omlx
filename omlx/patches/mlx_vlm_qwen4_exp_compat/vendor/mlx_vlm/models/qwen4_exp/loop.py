@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,17 @@ class LoopAdapter:
         self.loop_cd_omega = float(meta.get("loop_cd_omega", 0.0))
         self.loop_cd_ref = str(meta.get("loop_cd_ref", "first"))
         self.loop_cd_rms_mode = str(meta.get("loop_cd_rms_mode", "per_stream"))
+        self.loop_cd_rms_match = bool(meta.get("loop_cd_rms_match", True))
+        if not math.isfinite(self.loop_cd_omega) or self.loop_cd_omega < 0.0:
+            raise ValueError(
+                f"loop_cd_omega must be finite and >= 0.0, got {self.loop_cd_omega!r}"
+            )
+        if self.loop_cd_ref not in ("first", "prev"):
+            raise ValueError(f"unsupported loop_cd_ref {self.loop_cd_ref!r}")
+        if self.loop_cd_rms_mode not in ("per_stream", "global"):
+            raise ValueError(
+                f"unsupported loop_cd_rms_mode {self.loop_cd_rms_mode!r}"
+            )
         if self.mixer_source != "core_exit":
             raise ValueError(f"unsupported mixer_source {self.mixer_source!r}")
         if self.s_hat_mode not in ("rms_match", "mul_ref_rms"):
@@ -102,27 +114,52 @@ class LoopAdapter:
             "loop_cd_ref": str(meta.get("loop_cd_ref", "first")),
             "loop_cd_rms_mode": str(meta.get("loop_cd_rms_mode", "per_stream")),
         }
+        if not bool(meta.get("loop_cd_rms_match", True)):
+            payload["loop_cd_rms_match"] = False
         digest = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
         return digest[:16]
 
     @classmethod
-    def from_dir(cls, path: str | Path) -> "LoopAdapter":
+    def from_dir(
+        cls,
+        path: str | Path,
+        *,
+        loop_cd_omega: float | None = None,
+        loop_cd_ref: str | None = None,
+    ) -> "LoopAdapter":
         path = Path(path)
         if path.is_dir():
             return cls._load(
                 path / "loop_adapter_mlx.safetensors",
                 path / "loop_adapter_mlx.json",
+                loop_cd_omega=loop_cd_omega,
+                loop_cd_ref=loop_cd_ref,
             )
-        return cls._load(path, path.with_suffix(".json"))
+        return cls._load(
+            path,
+            path.with_suffix(".json"),
+            loop_cd_omega=loop_cd_omega,
+            loop_cd_ref=loop_cd_ref,
+        )
 
     @classmethod
-    def _load(cls, st_path: Path, json_path: Path) -> "LoopAdapter":
-        meta = json.loads(json_path.read_text())
+    def _load(
+        cls,
+        st_path: Path,
+        json_path: Path,
+        *,
+        loop_cd_omega: float | None = None,
+        loop_cd_ref: str | None = None,
+    ) -> "LoopAdapter":
+        meta = dict(json.loads(json_path.read_text()))
         if not meta.get("sha256"):
-            meta = dict(meta)
             meta["sha256"] = hashlib.sha256(st_path.read_bytes()).hexdigest()
+        if loop_cd_omega is not None:
+            meta["loop_cd_omega"] = float(loop_cd_omega)
+        if loop_cd_ref is not None:
+            meta["loop_cd_ref"] = str(loop_cd_ref)
         weights = mx.load(str(st_path))
         # mx.load arrays bind to the loading stream; evaluate here or the
         # first request on another thread has no stream to run them on.
@@ -211,20 +248,62 @@ class LoopAdapter:
         return out.reshape(*prefix, hc * d).astype(h.dtype)
 
     def apply_loop_cd(
-        self, s_final: mx.array, s_ref: mx.array, omega: float | None = None
+        self,
+        s_final: mx.array,
+        s_ref: mx.array,
+        omega: float | None = None,
+        *,
+        thinking_mask: bool | mx.array | None = None,
+        row_exact: bool = False,
     ) -> mx.array:
         """Optional LoopCD-Hidden contrastive decode before the coda."""
         eff = self.loop_cd_omega if omega is None else float(omega)
-        if eff == 0.0 or self.num_passes < 2:
+        if eff == 0.0 or self.num_passes < 2 or thinking_mask is False:
             return s_final
+        if (
+            row_exact
+            and s_final.ndim == 3
+            and s_final.shape[0] == 1
+            and s_final.shape[1] > 1
+        ):
+            rows = []
+            for r in range(s_final.shape[1]):
+                row_tm = (
+                    thinking_mask[:, r : r + 1]
+                    if isinstance(thinking_mask, mx.array) and thinking_mask.ndim >= 2
+                    else thinking_mask
+                )
+                rows.append(
+                    self.apply_loop_cd(
+                        s_final[:, r : r + 1, :],
+                        s_ref[:, r : r + 1, :],
+                        omega=eff,
+                        thinking_mask=row_tm,
+                        row_exact=False,
+                    )
+                )
+            return mx.concatenate(rows, axis=1)
         prefix = s_final.shape[:-1]
         if self.loop_cd_rms_mode == "global":
             mf = s_final.astype(mx.float32)
             rf = s_ref.astype(mx.float32)
-            ext = _rms_match(mf + eff * (mf - rf), mf)
-            return ext.astype(s_final.dtype)
-        hc, d = self.hc_count, self.hidden_size
-        mf4 = s_final.astype(mx.float32).reshape(*prefix, hc, d)
-        rf4 = s_ref.astype(mx.float32).reshape(*prefix, hc, d)
-        ext4 = _rms_match(mf4 + eff * (mf4 - rf4), mf4)
-        return ext4.reshape(*prefix, hc * d).astype(s_final.dtype)
+            ext = mf + eff * (mf - rf)
+            if self.loop_cd_rms_match:
+                ext = _rms_match(ext, mf)
+            out = ext.astype(s_final.dtype)
+        else:
+            hc, d = self.hc_count, self.hidden_size
+            mf4 = s_final.astype(mx.float32).reshape(*prefix, hc, d)
+            rf4 = s_ref.astype(mx.float32).reshape(*prefix, hc, d)
+            ext4 = mf4 + eff * (mf4 - rf4)
+            if self.loop_cd_rms_match:
+                ext4 = _rms_match(ext4, mf4)
+            out = ext4.reshape(*prefix, hc * d).astype(s_final.dtype)
+        if isinstance(thinking_mask, mx.array):
+            m = thinking_mask.astype(mx.bool_)
+            if m.ndim == 1:
+                m = m.reshape(m.shape[0], *([1] * (s_final.ndim - 1)))
+            elif m.ndim == s_final.ndim - 1:
+                m = m[..., None]
+            out = mx.where(m, out, s_final)
+        return out

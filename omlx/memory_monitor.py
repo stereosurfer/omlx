@@ -1727,8 +1727,7 @@ def _make_qwen4_exp_prefill_memory_profile(
         qsa_layers = sum(
             1
             for cache in caches
-            if type(cache).__name__
-            in {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
+            if type(cache).__name__ in _FULL_KV_CACHE_CLASS_NAMES
         )
     if qsa_layers <= 0:
         layer_types = _cfg_get(config, "layer_types") or ()

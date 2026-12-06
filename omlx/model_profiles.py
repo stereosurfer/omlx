@@ -91,6 +91,8 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "lora_adapter",
     "loopcd_enabled",
     "loopcd_skip_thinking",
+    "loop_cd_omega",
+    "loop_cd_ref",
 )
 
 # Excluded — never stored in a profile or template.
