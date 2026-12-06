@@ -74,14 +74,36 @@ def _row_exact_verify(model: Any, sampled_rows: int = 0, cache: Any = None) -> b
     return False
 
 
-def _single_row_nax_verify_enabled() -> bool:
-    """Opt-in switch to let single-request verify bypass row_exact and enter NAX verify kernels."""
-    return os.environ.get("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+_SINGLE_ROW_NAX_VERIFY_MIN_ROWS = 6
+
+
+def _single_row_nax_verify_min_rows() -> Optional[int]:
+    """Opt-in row threshold to let single-request verify bypass row_exact.
+
+    Disabled by default (returns None). Truthy flags (``1``/``true``/``yes``/``on``)
+    use ``_SINGLE_ROW_NAX_VERIFY_MIN_ROWS`` (6) so small verify blocks (e.g. M=4)
+    stay on row-exact decode without regressing, while larger blocks (e.g. M=6..8)
+    unseal NAX skinny/sg8 verify kernels. An explicit integer >= 2 overrides the
+    threshold for ablation experiments.
+    """
+    raw = os.environ.get("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", "").strip().lower()
+    if not raw or raw in ("0", "false", "no", "off"):
+        return None
+    if raw in ("1", "true", "yes", "on"):
+        return _SINGLE_ROW_NAX_VERIFY_MIN_ROWS
+    try:
+        min_rows = int(raw)
+    except ValueError:
+        return None
+    return min_rows if min_rows >= 2 else None
+
+
+def _bypass_single_row_exact(inputs: mx.array) -> bool:
+    min_rows = _single_row_nax_verify_min_rows()
+    if min_rows is None:
+        return False
+    verify_rows = int(inputs.shape[1]) if inputs.ndim >= 2 else 1
+    return verify_rows >= min_rows
 
 
 def _exact_verify_host(model: Any) -> Optional[Any]:
@@ -2545,7 +2567,7 @@ def _call_backbone_impl(
         row_exact=inputs.shape[0] == 1
         and inputs.shape[1] <= _context_copy.MAX_COPY + 1
         and _row_exact_verify(model, inputs.shape[1] if sampled else 0, cache)
-        and not _single_row_nax_verify_enabled(),
+        and not _bypass_single_row_exact(inputs),
     )
     _set_dspark_target_verify(model, exact_verify)
     try:
