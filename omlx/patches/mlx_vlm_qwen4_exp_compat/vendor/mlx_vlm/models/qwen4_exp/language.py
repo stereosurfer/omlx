@@ -5901,6 +5901,11 @@ class Qwen4ExpModel(nn.Module):
         defer_write,
         flush_write: bool = True,
         lora_scope: Optional[tuple[str, int, bool]] = None,
+        layer_offset: int = 0,
+        capture: Optional[set[int]] = None,
+        draft_capture: bool = False,
+        captured_by_id: Optional[dict[int, Any]] = None,
+        skip_first_draft_capture: bool = False,
     ):
         fa_cache = next(
             (c for layer, c in zip(layers, caches) if not layer.is_linear), None
@@ -5922,6 +5927,18 @@ class Qwen4ExpModel(nn.Module):
             ssm_mask = ssm_mask_override
         write = None
         for index, (layer, layer_cache) in enumerate(zip(layers, caches)):
+            phys_idx = layer_offset + index
+            attn_sink = (
+                []
+                if (
+                    draft_capture
+                    and captured_by_id is not None
+                    and capture
+                    and not (skip_first_draft_capture and index == 0)
+                    and (phys_idx - 1) in capture
+                )
+                else None
+            )
             layer_mask = ssm_mask if layer.is_linear else fa_mask
             token = _LOOP_LORA_SCOPE.set(lora_scope)
             try:
@@ -5935,15 +5952,34 @@ class Qwen4ExpModel(nn.Module):
                     target_verify=target_verify,
                     write=write,
                     defer_write=defer_write,
+                    attention_sink=attn_sink,
                 )
             finally:
                 _LOOP_LORA_SCOPE.reset(token)
+            if attn_sink:
+                captured_by_id[phys_idx - 1] = attn_sink[0]
             if defer_write:
                 h, write = h[0], h[1:]
             if eager and (
                 index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
             ):
                 mx.async_eval(h, *(write or ()))
+            if (
+                not draft_capture
+                and captured_by_id is not None
+                and capture
+                and phys_idx in capture
+            ):
+                if write is None:
+                    cap_mixed = self.hyper_connection_mixer(
+                        h, target_verify=target_verify
+                    )
+                else:
+                    cap_mixed, h = self.hyper_connection_mixer(
+                        h, target_verify=target_verify, write=write
+                    )
+                    write = None
+                captured_by_id[phys_idx] = cap_mixed
         if flush_write:
             if write is not None:
                 h = _hc_write(h, *write)
@@ -6005,8 +6041,24 @@ class Qwen4ExpModel(nn.Module):
             self.layers[ce:],
         )
         n_cache = cs + T * n_core + len(coda)
-        if capture_layer_ids:
-            raise ValueError("looped qwen4_exp does not support layer capture")
+        capture_list = list(capture_layer_ids) if capture_layer_ids else []
+        capture = set(capture_list)
+        n_phys = len(self.layers)
+        for lid in capture:
+            if lid < 0 or lid >= n_phys:
+                raise ValueError(
+                    f"capture_layer_id {lid} out of range for {n_phys} physical layers"
+                )
+        draft_capture = False
+        if capture and self.args.model_type == "qwen4_moe_text":
+            owner = getattr(self, "_omlx_mtp_prime_host", None)
+            draft_capture = (
+                owner is not None
+                and getattr(owner(), "_omlx_drafter", None) is not None
+            )
+        captured_by_id: Optional[dict[int, Any]] = (
+            {} if (hidden_sink is not None and capture) else None
+        )
         if cache is None:
             cache = [None] * n_cache
         else:
@@ -6070,9 +6122,22 @@ class Qwen4ExpModel(nn.Module):
             eager,
             defer_write,
             flush_write=True,
+            layer_offset=0,
+            capture=capture,
+            draft_capture=draft_capture,
+            captured_by_id=captured_by_id,
         )
         anchor = hidden_states
 
+        core0_capture = (
+            capture
+            if T == 1
+            else (
+                {cs - 1}
+                if (draft_capture and (cs - 1) in capture)
+                else None
+            )
+        )
         m_prev = self._run_loop_segment(
             anchor,
             core,
@@ -6085,10 +6150,15 @@ class Qwen4ExpModel(nn.Module):
             eager,
             defer_write,
             flush_write=True,
+            layer_offset=cs,
+            capture=core0_capture,
+            draft_capture=draft_capture,
+            captured_by_id=captured_by_id,
         )
         s0 = m_prev
         s_prev = m_prev
         for p in range(1, T):
+            is_final_pass = p == T - 1
             out = loop.workspace_entry(p, anchor, m_prev, row_exact=row_exact)
             pass_caches = core_caches[p]
             fa_cache = next(
@@ -6113,6 +6183,7 @@ class Qwen4ExpModel(nn.Module):
             for index, (layer, layer_cache) in enumerate(
                 zip(core, pass_caches)
             ):
+                phys_idx = cs + index
                 if (cs + index) in loop.mixer_layers:
                     if write is not None:
                         out = _hc_write(out, *write)
@@ -6120,6 +6191,18 @@ class Qwen4ExpModel(nn.Module):
                     out = loop.mixer(
                         p, cs + index, out, m_prev, row_exact=row_exact
                     )
+                attn_sink = (
+                    []
+                    if (
+                        is_final_pass
+                        and draft_capture
+                        and captured_by_id is not None
+                        and capture
+                        and index > 0
+                        and (phys_idx - 1) in capture
+                    )
+                    else None
+                )
                 layer_mask = ssm_mask if layer.is_linear else fa_mask
                 token = _LOOP_LORA_SCOPE.set(("core", p, row_exact))
                 try:
@@ -6133,9 +6216,12 @@ class Qwen4ExpModel(nn.Module):
                         target_verify=target_verify,
                         write=write,
                         defer_write=defer_write,
+                        attention_sink=attn_sink,
                     )
                 finally:
                     _LOOP_LORA_SCOPE.reset(token)
+                if attn_sink:
+                    captured_by_id[phys_idx - 1] = attn_sink[0]
                 if defer_write:
                     out, write = out[0], out[1:]
                 if eager and (
@@ -6143,6 +6229,23 @@ class Qwen4ExpModel(nn.Module):
                     or index % _EAGER_DISPATCH_EVERY == 0
                 ):
                     mx.async_eval(out, *(write or ()))
+                if (
+                    is_final_pass
+                    and not draft_capture
+                    and captured_by_id is not None
+                    and capture
+                    and phys_idx in capture
+                ):
+                    if write is None:
+                        cap_mixed = self.hyper_connection_mixer(
+                            out, target_verify=target_verify
+                        )
+                    else:
+                        cap_mixed, out = self.hyper_connection_mixer(
+                            out, target_verify=target_verify, write=write
+                        )
+                        write = None
+                    captured_by_id[phys_idx] = cap_mixed
             if write is not None:
                 out = _hc_write(out, *write)
             s_prev = m_prev
@@ -6173,6 +6276,10 @@ class Qwen4ExpModel(nn.Module):
             defer_write,
             flush_write=False,
             lora_scope=("coda", 0, row_exact),
+            layer_offset=ce,
+            capture=capture,
+            draft_capture=draft_capture,
+            captured_by_id=captured_by_id,
         )
 
         mixed = None
@@ -6204,6 +6311,15 @@ class Qwen4ExpModel(nn.Module):
             mixed = self.hyper_connection_mixer(
                 hidden_states, target_verify=target_verify
             )
+        if (
+            draft_capture
+            and captured_by_id is not None
+            and (n_phys - 1) in capture
+        ):
+            captured_by_id[n_phys - 1] = mixed
+        if hidden_sink is not None and captured_by_id is not None:
+            for lid in capture_list:
+                hidden_sink.append(captured_by_id[lid])
         return mixed
 
     def __call__(

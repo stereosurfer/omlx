@@ -3177,17 +3177,140 @@ def test_looped_qwen4_exp_expands_layers_and_zero_gate_is_identity(tmp_path):
     assert mx.array_equal(looped, base).item()
 
 
-def test_looped_qwen4_exp_rejects_layer_capture(tmp_path):
+def test_looped_qwen4_exp_layer_capture_matches_zero_gate_baseline(tmp_path):
     language = _loop_language_model()
     trunk = language.model
-    ids = mx.array([[1, 2, 3]])
+    ids = mx.array([[1, 2, 3, 4]])
+
+    # 1. Ordinary capture_layer_ids (mixed post-layer representations).
+    capture_ids = [0, 1, 2, 4, 5, 7]
+    base_sink = []
+    base_out = trunk(ids, cache=language.make_cache(), capture_layer_ids=capture_ids, hidden_sink=base_sink)
+    mx.eval(base_out, *base_sink)
 
     _loop_sidecar(tmp_path, hc=4, d=64, core=(2, 6), passes=2, mixer_layers=[3, 5])
     trunk.attach_loop(tmp_path)
-    caches = language.make_cache()
 
-    with pytest.raises(ValueError, match="layer capture"):
-        trunk(ids, cache=caches, capture_layer_ids=[3])
+    loop_sink = []
+    loop_out = trunk(ids, cache=language.make_cache(), capture_layer_ids=capture_ids, hidden_sink=loop_sink)
+    mx.eval(loop_out, *loop_sink)
+    assert mx.array_equal(loop_out, base_out).item()
+    assert len(loop_sink) == len(capture_ids)
+    for got, exp in zip(loop_sink, base_sink):
+        assert mx.array_equal(got, exp).item()
+
+    with pytest.raises(ValueError, match="out of range"):
+        trunk(ids, cache=language.make_cache(), capture_layer_ids=[8], hidden_sink=[])
+
+    # 2. DFlash draft_capture=True (qwen4_moe_text + attached _omlx_drafter).
+    base_lang = _loop_language_model()
+    base_lang.model.args.model_type = "qwen4_moe_text"
+    base_lang._omlx_drafter = object()
+    draft_ids = [0, 1, 2, 4, 5, 6, 7]
+    base_draft_sink = []
+    base_draft_out = base_lang.model(
+        ids,
+        cache=base_lang.make_cache(),
+        capture_layer_ids=draft_ids,
+        hidden_sink=base_draft_sink,
+    )
+    mx.eval(base_draft_out, *base_draft_sink)
+
+    trunk.args.model_type = "qwen4_moe_text"
+    language._omlx_drafter = object()
+    # Sync parameters? Reuse a fresh looped copy of base_lang by reloading base_lang weights:
+    trunk_weights = dict(tree_flatten(base_lang.parameters()))
+    language.load_weights(list(trunk_weights.items()), strict=False)
+    mx.eval(language.parameters())
+
+    loop_draft_sink = []
+    loop_draft_out = trunk(
+        ids,
+        cache=language.make_cache(),
+        capture_layer_ids=draft_ids,
+        hidden_sink=loop_draft_sink,
+    )
+    mx.eval(loop_draft_out, *loop_draft_sink)
+    assert mx.array_equal(loop_draft_out, base_draft_out).item()
+    assert len(loop_draft_sink) == len(draft_ids)
+    for lid, got, exp in zip(draft_ids, loop_draft_sink, base_draft_sink):
+        assert mx.array_equal(got, exp).item(), f"Mismatch at draft_capture layer {lid}"
+
+
+def test_looped_qwen4_exp_dflash_capture_row_exact_verify_parity(tmp_path):
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    language = _loop_language_model()
+    language.model.args.model_type = "qwen4_moe_text"
+    language._omlx_drafter = object()
+    trunk = language.model
+    _loop_sidecar(
+        tmp_path,
+        hc=4,
+        d=64,
+        core=(2, 6),
+        passes=3,
+        mixer_layers=[3, 5],
+        zero_gate=False,
+    )
+    trunk.attach_loop(tmp_path)
+
+    prompt = mx.array([[1, 2, 3, 4]])
+    window = mx.array([[5, 6, 7, 8]])
+    cap_ids = [1, 3, 5, 7]
+
+    serial_caches = language.make_cache()
+    verify_caches = language.make_cache()
+    mx.eval(language(prompt, cache=serial_caches).logits)
+    mx.eval(language(prompt, cache=verify_caches).logits)
+
+    serial_logits = []
+    serial_caps = [[] for _ in cap_ids]
+    serial_final = []
+    for i in range(window.shape[1]):
+        step_out = language(
+            window[:, i : i + 1],
+            cache=serial_caches,
+            capture_layer_ids=cap_ids,
+            return_hidden=True,
+        )
+        mx.eval(step_out.logits, *step_out.hidden_states)
+        serial_logits.append(step_out.logits)
+        # With return_hidden=True and capture_layer_ids non-empty, super().__call__
+        # appends final hidden_states after the len(cap_ids) captured tensors.
+        assert len(step_out.hidden_states) == len(cap_ids) + 1
+        for j, h in enumerate(step_out.hidden_states[: len(cap_ids)]):
+            serial_caps[j].append(h)
+        serial_final.append(step_out.hidden_states[-1])
+    expected_logits = mx.concatenate(serial_logits, axis=1)
+    expected_caps = [mx.concatenate(col, axis=1) for col in serial_caps]
+    expected_final = mx.concatenate(serial_final, axis=1)
+
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        verify_out = language(
+            window,
+            cache=verify_caches,
+            capture_layer_ids=cap_ids,
+            return_hidden=True,
+        )
+        mx.eval(verify_out.logits, *verify_out.hidden_states)
+    finally:
+        set_verify_qmm_armed(False)
+
+    assert verify_out.gdn_states is not None
+    assert len(verify_out.hidden_states) == len(cap_ids) + 1
+    max_logit_diff = float(mx.max(mx.abs(verify_out.logits - expected_logits)).item())
+    assert max_logit_diff < 1e-4, f"max_logit_diff={max_logit_diff}"
+    for lid, got, exp in zip(
+        cap_ids, verify_out.hidden_states[: len(cap_ids)], expected_caps
+    ):
+        max_diff = float(mx.max(mx.abs(got - exp)).item())
+        assert max_diff < 1e-4, f"cap layer {lid} max_diff={max_diff}"
+    max_final_diff = float(
+        mx.max(mx.abs(verify_out.hidden_states[-1] - expected_final)).item()
+    )
+    assert max_final_diff < 1e-4, f"max_final_diff={max_final_diff}"
 
 
 def _set_sidecar_loop_cd(dir_path, *, omega: float, ref: str) -> None:
