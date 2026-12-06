@@ -77,6 +77,7 @@ layers, so the GPU starts while the host still builds the verify.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from functools import wraps
 
@@ -115,6 +116,16 @@ _SG8_MIN_ROWS = 4
 _SG8_SINGLE_MIN_ROWS_NAX = 6
 
 
+def _m5_nax_unified_enabled() -> bool:
+    """Unified M5 Max Metal 4 NAX stack (default ON; set OMLX_QWEN4_M5_NAX_UNIFIED=0 to disable)."""
+    return os.environ.get("OMLX_QWEN4_M5_NAX_UNIFIED", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def set_verify_qmm_armed(flag: bool, *, row_exact: bool = False) -> None:
     """Arm/disarm verify-qmm routing (MTP verify forwards only).
 
@@ -124,6 +135,8 @@ def set_verify_qmm_armed(flag: bool, *, row_exact: bool = False) -> None:
     """
     _ROUTE_ARMED.value = bool(flag) and not row_exact
     _ROUTE_ARMED.row_exact = bool(flag) and bool(row_exact)
+    if not flag and _m5_nax_unified_enabled():
+        clear_group_sums()
     _ROUTE_ARMED.layers = 0
 
 
@@ -1734,7 +1747,7 @@ def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -
         return False
     if b == 8 and gs == 128:
         if m > _NAX_MMA_MAX_ROWS:
-            return False
+            return _m5_nax_unified_enabled()
         if n >= 65536 and m >= 6:
             return True
         return m >= nax_skinny_qmm.MIN_ROWS and n >= 4096
