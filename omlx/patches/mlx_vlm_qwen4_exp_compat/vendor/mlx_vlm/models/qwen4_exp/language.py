@@ -214,28 +214,45 @@ def get_ple_runtime_mode() -> str:
 
 
 _LOOP_ADAPTER_PATH: Path | None = None
+_LOOP_CD_OMEGA_OVERRIDE: float | None = None
+_LOOP_CD_REF_OVERRIDE: str | None = None
 
 
-def configure_loop_runtime(model_path: str | Path) -> Path | None:
+def configure_loop_runtime(
+    model_path: str | Path,
+    *,
+    loop_cd_omega: float | None = None,
+    loop_cd_ref: str | None = None,
+) -> Path | None:
     """Detect a ``loop_adapter_mlx`` sidecar beside the checkpoint.
 
     A sidecar is the pair ``loop_adapter_mlx.safetensors`` +
     ``loop_adapter_mlx.json`` in the model directory. Returns the model
     directory when both exist, else ``None``.
     """
-    global _LOOP_ADAPTER_PATH
+    global _LOOP_ADAPTER_PATH, _LOOP_CD_OMEGA_OVERRIDE, _LOOP_CD_REF_OVERRIDE
     _LOOP_ADAPTER_PATH = None
+    _LOOP_CD_OMEGA_OVERRIDE = None
+    _LOOP_CD_REF_OVERRIDE = None
     model_dir = Path(model_path).expanduser().resolve()
     if (
         (model_dir / "loop_adapter_mlx.safetensors").is_file()
         and (model_dir / "loop_adapter_mlx.json").is_file()
     ):
         _LOOP_ADAPTER_PATH = model_dir
+        _LOOP_CD_OMEGA_OVERRIDE = (
+            None if loop_cd_omega is None else float(loop_cd_omega)
+        )
+        _LOOP_CD_REF_OVERRIDE = None if loop_cd_ref is None else str(loop_cd_ref)
     return _LOOP_ADAPTER_PATH
 
 
 def get_loop_adapter_path() -> Path | None:
     return _LOOP_ADAPTER_PATH
+
+
+def get_loop_cd_overrides() -> tuple[float | None, str | None]:
+    return _LOOP_CD_OMEGA_OVERRIDE, _LOOP_CD_REF_OVERRIDE
 
 
 def _append_indexer_positions(
@@ -535,10 +552,12 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     preserve_auxiliary_kv_state = True
     step = 8192
     geometric_growth = True
+    _loop_cd_thinking: bool | None = None
 
     def __init__(self):
         super().__init__()
         self._init_indexer_cache()
+        self._loop_cd_thinking = None
 
     @property
     def state(self):
@@ -585,6 +604,7 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
 
     def extract(self, idx):
         cache = QSAKVCache()
+        cache._loop_cd_thinking = self._loop_cd_thinking
         if self.keys is not None:
             cache.keys = mx.contiguous(
                 self.keys[idx : idx + 1, :, : self.offset, :]
@@ -623,6 +643,7 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
 
         batch = BatchQSAKVCache(left_padding)
         padding = mx.array(left_padding)
+        batch._loop_cd_thinking = [self._loop_cd_thinking] * int(padding.size)
         if self.empty() and self.index_keys is None:
             return batch
         if padding.size != 1:
@@ -705,6 +726,7 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
 
     def to_quantized(self, group_size: int = 64, bits: int = 4):
         cache = QSAQuantizedKVCache(group_size=group_size, bits=bits)
+        cache._loop_cd_thinking = self._loop_cd_thinking
         if self.keys is None and self.index_keys is None:
             return cache
         base = super().to_quantized(group_size=group_size, bits=bits)
@@ -818,6 +840,7 @@ class BatchQSAKVCache:
         self.index_keys = None
         self.index_position_ids = None
         self.index_offset = 0
+        self._loop_cd_thinking: list[bool | None] | None = None
 
     # Invariant: after a deferred ragged rollback row ``r`` holds its tokens in
     # ``[left_padding[r], _idx - tail[r])`` of the K/V and raw indexer banks.
@@ -1180,13 +1203,16 @@ class BatchQSAKVCache:
         self.kv_cache.filter(batch_indices)
         # The KV bank drops the common left padding in place or by compacting.
         min_left = width_before - self.kv_cache._idx
-        if self.index_keys is None:
-            return
         kept = (
             batch_indices.tolist()
             if isinstance(batch_indices, mx.array)
             else list(batch_indices)
         )
+        flags = getattr(self, "_loop_cd_thinking", None)
+        if flags is not None:
+            self._loop_cd_thinking = [flags[row] for row in kept]
+        if self.index_keys is None:
+            return
         keys, positions = self.index_keys, self.index_position_ids
         width = self.index_offset
         length = width - min_left
@@ -1304,6 +1330,17 @@ class BatchQSAKVCache:
             sample_positions = self_positions
         else:
             sample_positions = other_positions
+        self_bs = int(self.left_padding.shape[0])
+        other_bs = int(other.left_padding.shape[0])
+        self_flags = getattr(self, "_loop_cd_thinking", None)
+        other_flags = getattr(other, "_loop_cd_thinking", None)
+        if self_flags is not None or other_flags is not None:
+            self._loop_cd_thinking = (
+                list(self_flags) if self_flags is not None else [None] * self_bs
+            ) + (
+                list(other_flags) if other_flags is not None else [None] * other_bs
+            )
+
         if sample_keys is None or sample_positions is None:
             self.kv_cache.extend(other.kv_cache)
             return
@@ -1351,6 +1388,12 @@ class BatchQSAKVCache:
     def extract(self, idx):
         self.realign_tails()
         cache = self._new_row_cache()
+        flags = getattr(self, "_loop_cd_thinking", None)
+        if flags is not None:
+            batch_size = len(flags)
+            norm_idx = idx + batch_size if idx < 0 else idx
+            if 0 <= norm_idx < batch_size:
+                cache._loop_cd_thinking = flags[norm_idx]
         base = self.kv_cache.extract(idx)
         cache.keys, cache.values, cache.offset = base.keys, base.values, base.offset
         # Caller-sized copy, as in QSAKVCache.extract: its first append rounds
@@ -1399,7 +1442,13 @@ class BatchQSAKVCache:
                         raise ValueError(
                             "Cannot merge a QSA batch with indexer state but no KV state"
                         )
-                    rows.extend(cls._empty_row_for(cache) for _ in range(batch_size))
+                    empty_rows = [cls._empty_row_for(cache) for _ in range(batch_size)]
+                    flags = getattr(cache, "_loop_cd_thinking", None)
+                    if flags is not None:
+                        for row_idx, empty_row in enumerate(empty_rows):
+                            if row_idx < len(flags):
+                                empty_row._loop_cd_thinking = flags[row_idx]
+                    rows.extend(empty_rows)
                 else:
                     rows.extend(cache.extract(idx) for idx in range(batch_size))
             elif isinstance(cache, row_type):
@@ -1444,6 +1493,9 @@ class BatchQSAKVCache:
             lengths.append(index_length)
 
         out, out.kv_cache = cls._build_merged_batch(rows)
+        row_flags = [getattr(row, "_loop_cd_thinking", None) for row in rows]
+        if any(flag is not None for flag in row_flags):
+            out._loop_cd_thinking = row_flags
         sample = next((row for row in rows if row.index_keys is not None), None)
         if sample is None:
             return out
@@ -1545,10 +1597,12 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
     preserve_auxiliary_kv_state = True
     step = 8192
     geometric_growth = True
+    _loop_cd_thinking: bool | None = None
 
     def __init__(self, group_size: int = 64, bits: int = 8):
         super().__init__(group_size=group_size, bits=bits)
         self._init_indexer_cache()
+        self._loop_cd_thinking = None
 
     def to_batch(self, left_padding):
         """Convert a singleton quantized QSA cache without dropping indexer state."""
@@ -1557,6 +1611,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
             left_padding, group_size=self.group_size, bits=self.bits
         )
         padding = mx.array(left_padding)
+        batch._loop_cd_thinking = [self._loop_cd_thinking] * int(padding.size)
         if self.empty() and self.index_keys is None:
             return batch
         if padding.size != 1:
@@ -1678,6 +1733,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
 
     def extract(self, idx):
         cache = QSAQuantizedKVCache(self.group_size, self.bits)
+        cache._loop_cd_thinking = self._loop_cd_thinking
         if self.keys is not None:
             cache.keys = tuple(
                 mx.contiguous(x[idx : idx + 1, :, : self.offset, :])
@@ -1731,6 +1787,7 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
         self.index_keys = None
         self.index_position_ids = None
         self.index_offset = 0
+        self._loop_cd_thinking: list[bool | None] | None = None
 
     @property
     def group_size(self) -> int:
@@ -5995,8 +6052,16 @@ class Qwen4ExpModel(nn.Module):
         )
         self.loop: Optional[LoopAdapter] = None
 
-    def attach_loop(self, path) -> None:
-        loop = LoopAdapter.from_dir(path)
+    def attach_loop(
+        self,
+        path,
+        *,
+        loop_cd_omega: float | None = None,
+        loop_cd_ref: str | None = None,
+    ) -> None:
+        loop = LoopAdapter.from_dir(
+            path, loop_cd_omega=loop_cd_omega, loop_cd_ref=loop_cd_ref
+        )
         if loop.hc_count != self.args.hc_count or (
             loop.hidden_size != self.args.hidden_size
         ):
@@ -6071,6 +6136,38 @@ class Qwen4ExpModel(nn.Module):
             return h
         return h, write
 
+    @staticmethod
+    def _resolve_loop_cd_thinking_mask(
+        cache: list[Any] | None, batch_size: int
+    ) -> bool | mx.array | None:
+        if not cache:
+            return None
+        carrier = next(
+            (
+                c
+                for c in cache
+                if c is not None and hasattr(c, "_loop_cd_thinking")
+            ),
+            None,
+        )
+        if carrier is None:
+            return None
+        flag = getattr(carrier, "_loop_cd_thinking", None)
+        if flag is None:
+            return None
+        if isinstance(flag, bool):
+            return flag
+        if isinstance(flag, list):
+            bools = [f is not False for f in flag]
+            if all(bools):
+                return True
+            if not any(bools):
+                return False
+            if len(bools) == batch_size:
+                return mx.array(bools, dtype=mx.bool_)
+            return True
+        return None
+
     def _looped_call(
         self,
         inputs,
@@ -6081,6 +6178,7 @@ class Qwen4ExpModel(nn.Module):
         capture_layer_ids,
         hidden_sink,
         gdn_sink,
+        thinking_mask=None,
         **kwargs,
     ):
         del kwargs
@@ -6220,7 +6318,17 @@ class Qwen4ExpModel(nn.Module):
             m_prev = out
 
         ref = s0 if loop.loop_cd_ref == "first" else s_prev
-        hidden_states = loop.apply_loop_cd(m_prev, ref)
+        eff_thinking_mask = (
+            thinking_mask
+            if thinking_mask is not None
+            else self._resolve_loop_cd_thinking_mask(cache, m_prev.shape[0])
+        )
+        hidden_states = loop.apply_loop_cd(
+            m_prev,
+            ref,
+            thinking_mask=eff_thinking_mask,
+            row_exact=row_exact,
+        )
         hidden_states, write = self._run_loop_segment(
             hidden_states,
             coda,
@@ -6278,6 +6386,7 @@ class Qwen4ExpModel(nn.Module):
         gdn_sink=None,
         **kwargs,
     ):
+        thinking_mask = kwargs.pop("thinking_mask", None)
         del kwargs
         if self.loop is not None:
             return self._looped_call(
@@ -6289,6 +6398,7 @@ class Qwen4ExpModel(nn.Module):
                 capture_layer_ids,
                 hidden_sink,
                 gdn_sink,
+                thinking_mask=thinking_mask,
             )
         if cache is not None and any(
             getattr(c, "_speculation", None) is not None for c in cache
