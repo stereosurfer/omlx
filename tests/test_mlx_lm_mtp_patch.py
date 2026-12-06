@@ -2324,6 +2324,38 @@ class TestRowExactVerifyGate:
         bg._call_backbone(_Model(), mx.zeros((batch, 4), dtype=mx.int32), [])
         assert calls[0] == (True, armed)
 
+    def test_row_exact_verify_opt_in_env_unseals_single_stream(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            bg,
+            "_set_verify_qmm_armed",
+            lambda flag, *, row_exact=False: calls.append((flag, row_exact)),
+        )
+
+        class _Model:
+            _omlx_mtp_row_exact_verify = True
+
+            def __call__(self, inputs, **kwargs):
+                return mx.zeros((*inputs.shape, 8)), mx.zeros((*inputs.shape, 4))
+
+        monkeypatch.delenv("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", raising=False)
+        calls.clear()
+        bg._call_backbone(_Model(), mx.zeros((1, 4), dtype=mx.int32), [])
+        assert calls[0] == (True, True)
+
+        monkeypatch.setenv("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", "0")
+        calls.clear()
+        bg._call_backbone(_Model(), mx.zeros((1, 4), dtype=mx.int32), [])
+        assert calls[0] == (True, True)
+
+        monkeypatch.setenv("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", "1")
+        calls.clear()
+        bg._call_backbone(_Model(), mx.zeros((1, 4), dtype=mx.int32), [])
+        assert calls[0] == (True, False)
+        calls.clear()
+        bg._call_backbone(_Model(), mx.zeros((4, 4), dtype=mx.int32), [])
+        assert calls[0] == (True, False)
+
 
 class TestPreLoadPatchDispatch:
     def test_dispatch_skips_when_mtp_disabled(self, tmp_path):
