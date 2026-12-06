@@ -83,7 +83,11 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
     assert vq._verify_route(4, 2048, 248320, 8, 128, bf16) == "vk"
     for M in (6, 7, 8, 16):
         assert vq._verify_route(M, 2048, 248320, 8, 128, bf16) == "skinny"
+    monkeypatch.setenv("OMLX_QWEN4_M5_NAX_UNIFIED", "0")
     assert vq._verify_route(17, 2048, 248320, 8, 128, bf16) is None
+    monkeypatch.setenv("OMLX_QWEN4_M5_NAX_UNIFIED", "1")
+    assert vq._verify_route(17, 2048, 248320, 8, 128, bf16) == "skinny"
+    monkeypatch.delenv("OMLX_QWEN4_M5_NAX_UNIFIED", raising=False)
     assert vq._verify_route(8, 2048, 6144, 8, 128, bf16) != "skinny"
     for M in (9, 16):
         assert vq._verify_route(M, 2048, 6144, 8, 128, bf16) == "skinny"
