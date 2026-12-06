@@ -1,74 +1,115 @@
-# StereoSurfer oMLX — Qwen4-35B-A3B Looped Recurrent Depth + Bit-Exact Lightning MTP
+# StereoSurfer oMLX — Qwen4-35B-A3B Looped Recurrent Depth + Bit-Exact MTP & DFlash2
 
-This branch (**`stereosurfer-qwen4-loop-mtp`**) packages StereoSurfer's Qwen4 performance/reliability PR stack together with upstream recurrent-depth adapter support and a full **Looped + Bit-Exact Lightning MTP** integration on top of [`jundot/omlx`](https://github.com/jundot/omlx) (Apache License 2.0).
+This branch (**`stereosurfer-qwen4-loop-mtp`**) packages StereoSurfer's complete Qwen4 optimization stack on top of [`jundot/omlx`](https://github.com/jundot/omlx) (Apache License 2.0): upstream-merged SSD PLE batching, `affine4` QSA KV quantization, prefix-cache tail promotion, draft `#6017` recurrent-depth Looped execution (including LoRA projection sites), optional `LoopCD-Hidden`, **Bit-Exact Lightning MTP**, and **40L + 72L Looped Bit-Exact `DFlash2`**.
 
-> **Attribution & License:** Derived from `jundot/omlx` (`origin/main` @ `8b15365`, Apache-2.0; retain the root `LICENSE`), integrating draft [PR #6017](https://github.com/jundot/omlx/pull/6017) with [Jason Titus's `Looped-Qwen4-35B-A3B`](https://github.com/jasontitus/loopedqwen) (`sliderforthewin/Looped-Qwen4-35B-A3B`, MIT) and evaluated on [`dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp`](https://huggingface.co/dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp).
+> **Attribution & License:** Derived from `jundot/omlx` (`origin/main` @ `546aa68`, Apache-2.0; retain root `LICENSE`), integrating draft [PR #6017](https://github.com/jundot/omlx/pull/6017) (including `@cropduster`'s `9194a2e9` LoRA pairs), [Jason Titus's `Looped-Qwen4-35B-A3B`](https://github.com/jasontitus/loopedqwen) (`sliderforthewin/Looped-Qwen4-35B-A3B`, MIT), [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), and evaluated on [`dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp`](https://huggingface.co/dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp).
 
 ---
 
-## Included Patch Stack (`origin/main@8b15365` + 4 Commits)
+## Included Patch Stack (`origin/main@546aa68` [includes merged `#6021` `ae58f5f7`] + 6 Feature/Fix Commits)
 
-1. **`4eecb2d`** ([`jundot/omlx#6015`](https://github.com/jundot/omlx/pull/6015)): `affine4` / `affine8` KV cache quantization support on Qwen4 QSA layers.
-2. **`76a2bd5`** ([`jundot/omlx#6021`](https://github.com/jundot/omlx/pull/6021)): Batched cross-shard PLE `pread` runs + `mincore` residency probe for SSD-offloaded Qwen4 PLE.
-3. **`211c33c`** ([`jundot/omlx#6023`](https://github.com/jundot/omlx/pull/6023)): Prefix-cache boundary tail promotion for repeated displaced prompt suffixes.
-4. **`a0933d3`**: Draft `#6017` `loop_adapter_mlx` loader + **Looped + Bit-Exact Lightning MTP**:
+1. **`df9b7e2`** ([`jundot/omlx#6015`](https://github.com/jundot/omlx/pull/6015), PR head `5efc370`): `affine4` / `affine8` KV cache quantization support on Qwen4 QSA layers, plus `batched_rows_attention` guard for `BatchQSAQuantizedKVCache`.
+2. **`1ba3a16`** ([`jundot/omlx#6023`](https://github.com/jundot/omlx/pull/6023)): Prefix-cache boundary tail promotion (`8.93×` faster repeat TTFT, `0 B` extra SSD on one-off prompts).
+3. **`991e47a`**: Draft `#6017` `loop_adapter_mlx` loader + **Looped + Bit-Exact Lightning MTP**:
    - Row-exact `_loop_matmul` slicing during multi-row verify windows (`row_exact=True`), restoring full Lightning MTP speculative decoding across all looped passes (`T=2` 56L / `T=3` 72L).
-   - Fixed `loop_cd_ref="prev"` stale `m_prev` bug, `_hc_write` flush boundaries, `loop-<sig>` SSD cache numerics revision isolation, and accurate 18-QSA-layer prefill memory profiling.
-   - Regression tests: **370 passed, 6 skipped** across `test_mlx_vlm_qwen4_exp_compat.py`, `test_affine4_integration.py`, `test_qwen4_qsa_decode_gather.py`, `test_qwen4_runtime_ple_fork_cpu.py`, `test_scheduler_boundary_completion.py`, and `test_scheduler_prefill_memory_guard.py`.
+   - Fixed `loop_cd_ref="prev"` stale `m_prev`, `_hc_write` flush boundaries, `loop-<sig>` SSD cache revision isolation, and 18-QSA-layer prefill memory profiling (`370 passed, 6 skipped`).
+4. **`1eee2b7`**: Optional **`LoopCD-Hidden`** runtime control (`loop_cd_omega`, `loop_cd_ref` in `ModelSettings` / `EnginePool` / `model_profiles`), per-request non-thinking gating, and **72L `affine4` QSA compatibility** (`BatchQSAQuantizedKVCache` prefill pricing + `Qwen4ExpAdapter.serves() -> False`; `628 passed, 6 skipped`).
+5. **`4c652e7`**: Absorbed `#6017` LoRA pairs (`9194a2e9`, e.g., `Qwen3.8-Flash-Next` 700 LoRA sites) with `row_exact=True` MTP verify parity, `sushi_compat` guard, and `#6065` looped PLE scheduling (`899 passed, 6 skipped`).
+6. **`8bc243a`**: **72L Looped + Bit-Exact `DFlash2`** (`capture_layer_ids` / `draft_capture` across prelude, pass-0 boundary, final core pass `p == T - 1`, and coda; `183 passed` across `test_mlx_vlm_qwen4_exp_compat.py` + `test_dflash_batched.py`).
 
 ---
 
-## Quick Reproduction (Apple Silicon Mac)
+## Quick Reproduction & Recommended Dual-Profile Settings
 
 ```bash
 # 1. Clone this branch & build native Metal kernels
 git clone -b stereosurfer-qwen4-loop-mtp https://github.com/stereosurfer/omlx.git omlx-stereosurfer-loop
 cd omlx-stereosurfer-loop
-# (Install dependencies into your Python 3.11+ MLX env, then build kernels)
 make kernels
 
-# 2. Download the base MLX Qwen4-35B-A3B-MTP model + 22.8 MB Looped T=3 sidecar
-#    Sidecar files from https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B (folder mlx/default_t3/):
-#      - loop_adapter_mlx.safetensors
-#      - loop_adapter_mlx.json
-#    Place (or symlink) those two files directly inside your Qwen4-35B model directory.
-#    Tip: Symlink the model directory into a second folder with the sidecar to keep separate
-#    "Fast (T=1, 40L)" and "Deep (T=3, 72L)" entries with zero extra disk usage.
+# 2. Download models (zero duplicate weight copies via symlinks):
+#    a) Base 4-bit MLX checkpoint: dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp
+#    b) 22.8 MB Looped T=3 sidecar: sliderforthewin/Looped-Qwen4-35B-A3B (folder mlx/default_t3/)
+#       -> Symlink base checkpoint into a second folder and link loop_adapter_mlx.{json,safetensors} there
+#          to run both Fast (40L) and Deep (72L) side-by-side with no extra weight storage.
+#    c) 754 MB DFlash2 block drafter: RadixArk/Qwen4-35B-A3B-Dflash2
 
 # 3. Serve locally on loopback
 python -m omlx.cli serve --host 127.0.0.1 --port 8011 --model-dir ~/.omlx/models
 ```
 
+### Recommended Settings (`4-bit oQ4e`, 22.1–22.8 GiB Peak — Coexists with Image/Video Workloads)
+
+Both `Fast 40L` and `Deep 72L` share `qwen4_ple_ssd_offload=True`, `a8_prefill_enabled=True`, `mtp_enabled=False`, `dflash_enabled=True`, `dflash_draft_model=<path to Qwen4-35B-A3B-Dflash2>`, `dflash_verify_mode="dflash"`:
+
+| Knob | Multi-Agent / Balanced (`c=1..4`) | Single-User Peak Latency (`c=1`) | Ultra-Long Context (`64K–164K`) |
+|---|---|---|---|
+| `dflash_block_size` | **`4`** (oMLX causal default) | **`8`** (full trained draft block) | `4` |
+| `dflash_verify_mode` | **`"dflash"`** (full block verify) | **`"dflash"`** | `"dflash"` / `"adaptive"` |
+| `turboquant_kv_enabled` | `False` (`BF16`, **22.1–22.8 GiB**) | `False` (`BF16`, **22.1–22.6 GiB**) | **`True` (`affine4`, `skip_last=True`, 27.9–29.1 GiB)** |
+| `loop_cd_omega` | `0.0` (default) | `0.0` (default) | `0.0` (default) |
+
 ---
 
 ## Verified Benchmarks (`Apple M5 Max 128 GB`, `mlx 0.32.5`)
 
-> **Important:** Both `Stock T=1 + MTP` (40L) and `Looped T=3 + MTP` (72L) arms below ran on this **StereoSurfer oMLX** stack (`origin/main@8b15365` + `#6015` + `#6021` + `#6023` + `#6017` Looped-MTP fix). Below is both the engine-level comparison vs. unoptimized upstream `oMLX 0.8.5` / `origin/main` and the 40L vs. 72L model comparison.
+**Checkpoint:** `dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp` (4-bit `oQ4e`, PLE SSD offload, `temperature=0.0`, Looped `T=3` with `ω=0.0`).
 
-**Checkpoint:** `dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp` (4-bit `oQ4e`, lossless BF16 KV cache unless noted, `temperature=0.0`, strict `stop`-only grading, Looped `T=3` with `ω=0.0`).
+### 1. Native `DFlash2` (`RadixArk/Qwen4-35B-A3B-Dflash2`, `754 MB`) on 40L & 72L Looped (`max_tokens=1024`)
 
-### Engine Upgrades vs. Upstream (`oMLX 0.8.5` / `origin/main` / Draft `#6017`)
+Same prompts, isolated subprocess per arm (`BF16 KV` unless marked `affine4`). Even without retraining the 40L DFlash2 drafter for 72L, acceptance on 72L stays **76–89.5%** with **100% SHA-256 greedy parity (`4/4`)**.
+
+#### 40L Stock StereoSurfer oMLX (`c=1` & `c=4`)
+| Arm (`40L`, 4-bit) | Peak RAM | Non-Think `c=1` (Code / Tech) | Think `c=1` (Math / Code) | `c=4` Non-Think | `c=4` Think | Greedy Parity |
+|---|---:|---:|---:|---:|---:|---|
+| `No-Draft` | `21.07 GiB` | `74.9 / 105.0 tok/s` | `109.6 / 107.6 tok/s` | `238.55 tok/s` | `225.93 tok/s` | baseline |
+| `Lightning MTP` | `22.01 GiB` | `148.0 / 143.2` (`69.5%`, `2.24 t/c`) | `162.8 / 160.4` (`80.7%`, `2.39 t/c`) | `243.20 tok/s` | `187.11 tok/s` | **100% (`4/4`)** |
+| `DFlash2 b=4 adaptive` | `22.16 GiB` | `193.1 / 130.8` (`76.4%`, `2.78 t/c`) | `209.0 / 173.9` (`88.7%`, `3.36 t/c`) | `233.61 tok/s` | **`236.21 tok/s`** | **100% (`4/4`)** |
+| **`DFlash2 b=4 full`** | `22.12 GiB` | `197.1 / 132.0` (`75.9%`, `2.81 t/c`) | `211.1 / 175.9` (`88.3%`, `3.38 t/c`) | **`253.56 tok/s`** | `229.13 tok/s` | **100% (`4/4`)** |
+| **`DFlash2 b=8 full`** | **`22.08 GiB`** | **`202.8`** / `129.6` (`3.53 t/c`) | **`298.9 / 200.7`** (`86.8%`, `5.16 t/c`) | `208.58 tok/s` | `201.47 tok/s` | **100% (`4/4`)** |
+| `DFlash2 + affine4` | `23.22 GiB` | `145.3 / 130.2` (`77.4%`) | `206.8 / 168.8` (`87.6%`) | `200.76 tok/s` | `203.22 tok/s` | 24.3K NIAH `2/2` (`66.6`) |
+
+#### 72L Looped `T=3` (`8bc243a`, `ω=0.0`, `c=1` & `c=4`)
+| Arm (`72L T=3`, 4-bit) | Peak RAM | Non-Think `c=1` (Code / Tech) | Think `c=1` (Math / Code) | `c=4` Non-Think | `c=4` Think | Greedy Parity |
+|---|---:|---:|---:|---:|---:|---|
+| `No-Draft` | `21.61 GiB` | `59.5 / 60.0 tok/s` | `59.6 / 58.8 tok/s` | `136.79 tok/s` | `125.79 tok/s` | baseline |
+| `Lightning MTP` | `22.70 GiB` | `95.5 / 87.1` (`72.9%`, `2.14 t/c`) | `104.2 / 96.2` (`79.2%`, `2.47 t/c`) | `136.31 tok/s` | `133.07 tok/s` | **100% (`4/4`)** |
+| `DFlash2 b=4 adaptive` | `22.78 GiB` | `111.9 / 89.8` (`77.0%`, `2.56 t/c`) | `133.2 / 113.9` (`89.3%`, `3.38 t/c`) | `150.88 tok/s` | **`147.93 tok/s`** | **100% (`4/4`)** |
+| **`DFlash2 b=4 full`** | `22.80 GiB` | **`116.2 / 92.8`** (`76.1%`, `2.82 t/c`) | `136.5 / 113.8` (**`89.5%`**, `3.44 t/c`) | **`155.05 tok/s`** | `146.14 tok/s` | **100% (`4/4`)** |
+| **`DFlash2 b=8 full`** | **`22.61 GiB`** | `103.6 / 72.0` (`3.54 t/c`) | **`164.3 / 106.5`** (`87.7%`, `5.23 t/c`) | `118.85 tok/s` | `111.15 tok/s` | **100% (`4/4`)** |
+| `DFlash2 + affine4` | `29.12 GiB` | `118.4 / 93.0` (`77.7%`) | `139.5 / 117.3` (`89.2%`) | `138.12 tok/s` | `130.18 tok/s` | 24.3K NIAH `2/2` (`54.9`) |
+
+### 2. Engine Upgrades vs. Upstream (`oMLX 0.8.5` / `origin/main` / Draft `#6017`)
 | Upgrade | Baseline | StereoSurfer oMLX | Measured Gain |
 |---|---|---|---|
-| **72L Looped + Lightning MTP** (this branch) | Draft `#6017`, `c=1` no-MTP: `67.8–68.6 tok/s` | `c=1` **bit-exact** `84.5–118.3 tok/s` | **Up to +74% (`1.74×`) at same `c=1`** (`1653/1653` greedy parity) |
-| **16K Cross-Boundary Repeat TTFT** (`PR #6023`) | `oMLX 0.8.5`: `8,192/16,201` hit, `1.49s` TTFT (`72.22` wall) | `16,196/16,201` hit, **`0.167s` TTFT** (`123.44` wall) | **`8.93×` faster TTFT**, **`+70.9%` wall tok/s**, `0 B` extra SSD on one-off prompts |
-| **PLE SSD Eviction & Cold Prefill** (`PR #6021`) | `origin/main` (`mtp=False`): 4K evicted `8.587s`; cold `1.603s`/`3.378s` | 4K evicted **`1.661s`**; cold **`1.048s`** / **`2.260s`** | **`5.17×` faster eviction recovery**, **`1.53× / 1.49×` cold prefill** (`0` extra RAM) |
-| **QSA KV Cache Quantization** (`PR #6015`) | `oMLX 0.8.5`: silently ignored (remained BF16 `643.5 MiB` @ 32K) | `affine4`: **`227.25 MiB` @ 32K** (`-439 MiB` @ 21K peak, Needle `5/5`) | **`-64.7%` KV RAM** (tradeoff: `-25%` unspeculative decode; intended for long-ctx / 32–64 GB Macs) |
-| **16K 40L Decode & Parity** (incl. upstream `#5953`) | `oMLX 0.8.5` 16K `repeat_3`: `122.75 tok/s` | **`133.54 tok/s`** (`+8.8%` via upstream `#5953`); `11/11` HTTP tests match `0.8.5` | Exact SHA-256 greedy parity across all 11 HTTP tests |
+| **72L Looped + DFlash2 / MTP** | Draft `#6017`, `c=1` no-spec: `59.5–68.6 tok/s` | **DFlash2 `c=1` `116–164 tok/s`** (MTP `84.5–118.3`) | **Up to `2.76×` at `c=1`**, **100% bit-exact** |
+| **40L Native DFlash2** | Unspeculative `40L` `74.9–109.6 tok/s` | **`b=8`: `202.8–298.9 tok/s`** / **`b=4 c=4`: `253.6`** | **Up to `2.73×` at `c=1`** (`22.1 GiB` peak vs `48.8 GB` 8-bit) |
+| **16K Cross-Boundary Repeat TTFT** (`PR #6023`) | `oMLX 0.8.5`: `8,192/16,201` hit, `1.49s` TTFT | `16,196/16,201` hit, **`0.167s` TTFT** (`123.44` wall) | **`8.93×` faster TTFT**, **`+70.9%` wall tok/s** |
+| **PLE SSD Eviction & Cold Prefill** (`PR #6021`, **merged**) | `origin/main` (`mtp=False`): 4K evicted `8.587s` | 4K evicted **`1.661s`**; cold `1.048s / 2.260s` | **`5.17×` faster eviction recovery**, `1.53× / 1.49×` cold prefill |
+| **QSA KV Quantization** (`PR #6015`) | `oMLX 0.8.5`: silently ignored (BF16) | `affine4`: `227.25 MiB` @ 32K / `1,665 MiB` @ 135K | **`-64.7%` to `-67.9%` QSA KV RAM** |
 
-### Throughput & Bit-Exact Parity (Same StereoSurfer oMLX Stack)
-| Mode | Concurrency | Speed | Notes | Peak RAM |
-|---|---:|---:|---|---:|
-| Looped `T=3` (MTP Off, `#6017` base) | 1 | `67.8–68.6 tok/s` | Baseline | `21.0 GiB` |
-| **StereoSurfer `T=3 + MTP`** | 1 | **`84.5–118.3 tok/s`** | **Up to +74% at `c=1`**, **100% bit-exact** (`75–76%` accept) | `21.8–22.5 GiB` |
-| **StereoSurfer `T=3 + MTP`** (short probe) | 4 | **`168.8 tok/s`** | **`+42.7%` vs `c=1` probe**, `78.3%` accept (`1024`-tok cap) | `23.2 GiB` |
-| Full 183-task suites (`40L T=1` / `72L T=3`) | 4 | `168–199` / **`100–119 tok/s`** | `1.91M` tokens total across both arms, `0` crashes | `22.6–26.7` / `23.5–30.7 GiB` |
-
-### Accuracy (`n = 183` Across 3 Public Benchmarks)
+### 3. Accuracy (`n = 183` Across 3 Public Benchmarks, Strict `stop`-Only, `ω=0.0`)
 | Benchmark | Stock `T=1 + MTP` | **Looped `T=3 + MTP`** | Delta | Notes |
 |---|---:|---:|---:|---|
 | **`AIME 2025`** (`n=30`, `28,672` cap) | `24/30` (`80.0%`) | **`26/30` (`86.7%`)** | **`+6.7 pp`** | Part II `15/15 (100%)`, `-8.8%` tokens, cap hits `6 → 3` |
 | **`BFCL v3`** (`n=120`, AST exact) | `111/120` (`92.5%`) | `111/120` (`92.5%`) | `0.0 pp` (`+1/-1`) | `multiple 96.7%`, `parallel_multiple 88.3%` |
 | **`LiveCodeBench v6 Hard 33`** (`1,321` tests) | `10/33` (`30.3%`) | `10/33` (`30.3%`) | `0.0 pp` (`+2/-2`) | Matches upstream H100 `T=3 ω=0`; Sushi-10 `4/10 → 5/10` |
 
-> **Disclosures:** Benchmarks above ran on a 4-bit uncensored checkpoint (`dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp`) rather than upstream FP8 weights, with `ω=0.0` (no `LoopCD-Hidden` yet).
+### 4. Ultra-Long Context (`72L / 18-QSA` + `affine4` KV + `MTP`, `135K–164K`)
+Verified across the `131,072`-token `qsa_fast.py` block-select boundary using 5-depth NIAH recall probes:
+
+| Configuration | QSA KV RAM | Peak MLX RAM | Decode Speed | NIAH Recall |
+|---|---:|---:|---:|---:|
+| `135K` (`134,882 tok`) BF16 | `5,184.0 MiB` | `31.366 GiB` | `72.21 tok/s` | `5/5` |
+| **`135K` (`134,882 tok`) `affine4` (`skip_last=True`)** | **`1,665.0 MiB (-67.9%)`** | **`27.930 GiB (-3.44 GiB)`** | **`72.13 tok/s`** | **`5/5`** |
+| `135K` (`134,882 tok`) `affine4` (all 18 QSA) | `1,458.0 MiB (-71.9%)` | `27.728 GiB` | `72.02 tok/s` | `5/5` |
+| `135K` `affine4` (`skip_last=True`) + `LoopCD ω=0.15` (thinking) | `1,665.0 MiB` | `27.930 GiB` | `74.12 tok/s` (`91.32%` accept) | `5/5` |
+| **`164K` (`163,904 tok`) `affine4` (`skip_last=True`)** | **`2,035.0 MiB`** | **`28.844 GiB`** (`< 135K` BF16) | **`74.53 tok/s`** | **`5/5`** |
+| `c=2` `16K` mixed batch (`BatchQSAQuantized × 17 + BatchQSA × 1`) | `392.8 MiB` | `25.097 GiB` | `82.56%` accept | **`10/10`** |
+
+### 5. Optional `LoopCD-Hidden` (`ω=0.15`) Evaluation (`1eee2b7`)
+- **Smoke parity & gating:** 100% bit-exact `No-MTP` vs `MTP` (`629`/`1024` tok; `64.9/65.2 → 110.7/102.3 tok/s`, `74.71%` accept), 100% SHA-256 non-thinking gate parity (`ω=0.15` vs `ω=0.0`), and `c=2` mixed batch verified (`83.16%` accept).
+- **`LiveCodeBench v6 Hard 33` (`c=4`, `temp=0.0`, 32K cap):** `9/33` (`27.3%`), `21/33` cap hits, `110.24 tok/s`, `30.833 GiB` peak (`77.46%` accept) vs `ω=0.0` `10/33`, `19/33` cap hits (McNemar `p=1.0`, `+1/-2`).
+- **Default recommendation:** Keep `loop_cd_omega=0.0` as default; leave `loop_cd_omega` / `loop_cd_ref` as opt-in runtime controls.
+
+> **Disclosures:** Benchmarks above ran on a 4-bit uncensored checkpoint (`dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp`) rather than upstream FP8 weights. The 183-task accuracy table ran at default `loop_cd_omega=0.0`, while optional `LoopCD-Hidden` (`ω=0.15`) runtime control is implemented in `1eee2b7` and evaluated above.
