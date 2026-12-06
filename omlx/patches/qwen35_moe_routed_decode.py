@@ -79,6 +79,7 @@ nothing to bound here. Only scheduling changes.
 from __future__ import annotations
 
 import logging
+import os
 from functools import cache, wraps
 from typing import NamedTuple
 
@@ -90,6 +91,21 @@ from . import live_rows
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
+from .qwen35_moe_dedup_nax import moe_dedup_nax_verify
+
+
+def _m5_nax_unified_enabled() -> bool:
+    return os.environ.get("OMLX_QWEN4_M5_NAX_UNIFIED", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _arena_moe_dedup_max_rows() -> int:
+    """Metal 4 NAX expert-deduplicated MoE verify row cap (default 32 under unified stack)."""
+    return 32 if _m5_nax_unified_enabled() else 0
 from .qwen35_moe_router import (
     TOPK_HEADER,
     fused_router_topk,
@@ -1303,10 +1319,18 @@ def _ensure_verify_window_patch(cls) -> None:
     @wraps(original)
     def verify_window(self, feed_forward, x):
         row_exact = is_row_exact_armed()
-        if (row_exact or is_verify_armed()) and isinstance(feed_forward, cls):
-            y = None if row_exact else routed_nax_moe(feed_forward, x)
-            if y is None:
-                y = routed_verify_window(feed_forward, x)
+        armed = row_exact or is_verify_armed()
+        if armed and isinstance(feed_forward, cls):
+            if not row_exact:
+                max_dedup = _arena_moe_dedup_max_rows()
+                if max_dedup and (x.shape[0] * x.shape[1]) <= max_dedup:
+                    y = moe_dedup_nax_verify(feed_forward, x)
+                    if y is not None:
+                        return y
+                y = routed_nax_moe(feed_forward, x)
+                if y is not None:
+                    return y
+            y = routed_verify_window(feed_forward, x)
             if y is not None:
                 return y.reshape(x.shape)
             if not row_exact and x.size > _ROW_EXACT_MAX_ROWS * x.shape[-1]:
@@ -1339,9 +1363,19 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
     def patched_call(self, x):
         global _DISABLED, _PROVEN
         plan = routed_decode_plan(self, x)
-        if plan is None and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] > 1:
-            # Batched one-token decode: every row runs the one-token
-            # arithmetic of its own stream in the window launches.
+        if plan is None and x.ndim == 3 and x.shape[0] > 1:
+            if x.shape[1] > 1 and not is_row_exact_armed():
+                max_dedup = _arena_moe_dedup_max_rows()
+                if max_dedup and (x.shape[0] * x.shape[1]) <= max_dedup:
+                    y = moe_dedup_nax_verify(self, x)
+                    if y is not None:
+                        return y
+                y = routed_nax_moe(self, x)
+                if y is not None:
+                    return y
+            # Batched one-token decode (L == 1) and short multi-request calls:
+            # every row runs the one-token arithmetic of its own stream so
+            # batched L == 1 decode stays row-exact with solo decode.
             y = routed_verify_window(self, x)
             if y is not None:
                 return y.reshape(x.shape)

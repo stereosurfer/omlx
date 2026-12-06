@@ -31,6 +31,7 @@ from omlx.utils.hardware import get_apple_gpu_generation
 
 from omlx.oqh.trellis import TrellisLinear
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
+from omlx.patches import qwen35_deferred_realign
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches import half_products
 from omlx.patches import qwen35_deferred_realign as _deferred
@@ -38,7 +39,7 @@ from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import live_rows, row_exact_gemv, row_exact_qmv
 from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_mtp.qwen35_verify_attention import verify_attention_fits
-from omlx.patches.module_cache import stacked_weights
+from omlx.patches.module_cache import stacked_quantized_weights, stacked_weights
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
@@ -76,15 +77,18 @@ from .qsa_fast import (
     contiguous_causal_gathered_qsa_decode,
     decode_block_selection_mask,
     decode_block_selection_masks_rows,
+    decode_block_selection_scores_blocks,
     decode_block_selection_scores_masks,
     masked_decode_sdpa,
     masked_decode_sdpa_rows,
+    nax_sparse_gqa_verify,
     pool_completed_index_keys,
 )
 from . import attn_fused, hc_fused, qsa_nax, qsa_verify
 from .loop import LoopAdapter
 
 _ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
+_NAX_SPARSE_QSA_LOGGED = False
 
 logger = logging.getLogger(__name__)
 
@@ -704,6 +708,18 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
             batch.index_keys = index_keys
             batch.index_position_ids = positions
             batch.index_offset = index_keys.shape[1]
+            if (
+                qsa_nax._sparse_qsa_nax_enabled()
+                and self.offset >= qsa_nax._sparse_qsa_min_ctx()
+                and self._pooled_index_keys is not None
+                and self._pooled_index_offset > 0
+                and self._pooled_index_ratio is not None
+            ):
+                bank = _BatchPooledBank(1, self._pooled_index_ratio, self._pooled_index_tag)
+                bank.blocks = [int(self._pooled_index_offset)]
+                bank.tokens = [int(self.offset)]
+                bank.keys = self._pooled_index_keys[:, : self._pooled_index_offset]
+                batch._pooled_bank = bank
         return batch
 
     @classmethod
@@ -1242,8 +1258,13 @@ class BatchQSAKVCache:
 
         # An append keeps every row's content in place: the bank stays.
         start = int(cached_keys.shape[1])
-        end = start + int(keys.shape[1])
-        if not self._index_capacity_managed or end > int(self._index_keys.shape[1]):
+        length = int(keys.shape[1])
+        end = start + length
+        if (
+            not self._index_capacity_managed
+            or cached_positions.shape[:-1] != self._index_position_ids.shape[:-1]
+            or end > int(self._index_keys.shape[1])
+        ):
             capacity = _ladder_capacity(end, self.index_step)
             new_keys = mx.zeros(
                 (cached_keys.shape[0], capacity, cached_keys.shape[-1]),
@@ -1286,6 +1307,7 @@ class BatchQSAKVCache:
         *,
         cache_tag=None,
         rows: Optional[list[int]] = None,
+        tails: Optional[list[int]] = None,
     ) -> mx.array:
         """Completed-block bank ``[B, blocks, D]`` of every row (or ``rows``),
         row ``i``'s real tokens starting at column ``paddings[i]``: the blocks
@@ -1639,6 +1661,21 @@ class BatchQSAKVCache:
                     self.index_position_ids[idx : idx + 1, padding : self.index_offset],
                     rows,
                 )
+            bank = self._pooled_bank
+            if (
+                qsa_nax._sparse_qsa_nax_enabled()
+                and bank is not None
+                and bank.keys is not None
+                and idx < len(bank.blocks)
+                and bank.blocks[idx] > 0
+            ):
+                n_blk = int(bank.blocks[idx])
+                cache._pooled_index_keys = mx.contiguous(
+                    bank.keys[idx : idx + 1, :n_blk]
+                )
+                cache._pooled_index_offset = n_blk
+                cache._pooled_index_ratio = bank.ratio
+                cache._pooled_index_tag = None if bank.tag is None else bank.tag()
         return cache
 
     def to_singleton(self):
@@ -1774,6 +1811,56 @@ class BatchQSAKVCache:
             [row[1] for row in padded_rows], axis=position_axis
         )
         out.index_offset = target
+        # Preserve already-pooled indexer blocks (C3) so boundary extract+merge
+        # does not force a cold re-pool over tens of thousands of tokens.
+        pooled_ref = (
+            next(
+                (
+                    r
+                    for r in rows
+                    if getattr(r, "_pooled_index_keys", None) is not None
+                    and getattr(r, "_pooled_index_offset", 0) > 0
+                    and getattr(r, "_pooled_index_ratio", None) is not None
+                ),
+                None,
+            )
+            if qsa_nax._sparse_qsa_nax_enabled()
+            else None
+        )
+        if pooled_ref is not None:
+            ratio = pooled_ref._pooled_index_ratio
+            tag = pooled_ref._pooled_index_tag
+            if all(
+                (
+                    getattr(r, "_pooled_index_keys", None) is None
+                    or (
+                        r._pooled_index_ratio == ratio
+                        and r._pooled_index_tag is tag
+                    )
+                )
+                for r in rows
+            ):
+                blocks = [
+                    int(r._pooled_index_offset)
+                    if getattr(r, "_pooled_index_keys", None) is not None
+                    else 0
+                    for r in rows
+                ]
+                max_blk = max(blocks)
+                if max_blk > 0:
+                    step = out.pooled_bank_step
+                    cap = -(-max_blk // step) * step
+                    dim = pooled_ref._pooled_index_keys.shape[-1]
+                    dtype = pooled_ref._pooled_index_keys.dtype
+                    bank = _BatchPooledBank(len(rows), ratio, tag)
+                    bank.blocks = blocks
+                    bank.tokens = [int(r.offset) for r in rows]
+                    bank_keys = mx.zeros((len(rows), cap, dim), dtype=dtype)
+                    for i, (r, nb) in enumerate(zip(rows, blocks)):
+                        if nb > 0:
+                            bank_keys[i : i + 1, :nb] = r._pooled_index_keys[:, :nb]
+                    bank.keys = bank_keys
+                    out._pooled_bank = bank
         return out
 
     def size(self):
@@ -3142,6 +3229,276 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         output = output.reshape(batch, length, -1)
         return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
 
+    def _nax_qkv_index_project(self, x: mx.array):
+        """Project ``(q_proj, k_proj, v_proj, index_qk_proj)`` in one stacked launch."""
+        projs = (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
+        stacked = stacked_quantized_weights(
+            projs, "_omlx_nax_qkv_index", dtype=x.dtype
+        )
+        if stacked is None:
+            return None
+        weights, scales, biases, offsets, gs, bits, mode = stacked
+        batch, length, width = x.shape
+        rows = batch * length
+        x2 = x.reshape(rows, width)
+        if rows > 16:
+            from omlx.patches import qwen35_verify_qmm
+
+            if qwen35_verify_qmm.skinny_eligible(
+                rows, width, scales.shape[0], bits, gs, x.dtype
+            ):
+                from omlx.custom_kernels import nax_skinny_qmm
+
+                out = nax_skinny_qmm.skinny_qmm(
+                    x2,
+                    weights,
+                    scales,
+                    biases,
+                    width,
+                    scales.shape[0],
+                    bits=bits,
+                    group_size=gs,
+                )
+            else:
+                out = mx.quantized_matmul(
+                    x2,
+                    weights,
+                    scales=scales,
+                    biases=biases,
+                    transpose=True,
+                    group_size=gs,
+                    bits=bits,
+                    mode=mode,
+                )
+        else:
+            out = mx.quantized_matmul(
+                x2,
+                weights,
+                scales=scales,
+                biases=biases,
+                transpose=True,
+                group_size=gs,
+                bits=bits,
+                mode=mode,
+            )
+        out = out.reshape(batch, length, -1)
+        q_out, k_out, v_out, index_out = mx.split(out, offsets, axis=-1)
+        return q_out, k_out, v_out, index_out
+
+    def _nax_sparse_verify_eligible(
+        self,
+        x: mx.array,
+        mask: Optional[mx.array],
+        cache: Optional[Any],
+        position_ids: Optional[mx.array],
+        position_embeddings: Optional[tuple[mx.array, mx.array]],
+        target_verify: bool,
+    ) -> bool:
+        """Non-row-exact Metal 4 NAX sparse QSA verify (past 2K budget, M=1..32, C3).
+
+        Uses stacked QKV+indexer projection via MLX ``qmv_nax`` / ``skinny_qmm``,
+        fused ``decode_block_selection_scores_blocks`` (direct BF16 -> ascending
+        top-512 block ids, no bool mask), and Split-K ``qsa_nax.sparse_gqa_attention``.
+        Works for both 2D text and 3D MRoPE ``position_ids``.
+        """
+        if not (
+            qsa_nax._sparse_qsa_nax_enabled()
+            and target_verify
+            and is_verify_armed()
+            and not _row_exact_verify_armed()
+            and qsa_nax.nax_available()
+        ):
+            return False
+        causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
+        if not (
+            x.ndim == 3
+            and x.shape[0] == 1
+            and 1 <= x.shape[1] <= 32
+            and x.dtype == mx.bfloat16
+            and causal_mask
+            and type(cache) is QSAKVCache
+            and isinstance(cache.offset, int)
+            and position_embeddings is None
+            and self.head_dim == 256
+            and self.num_key_value_heads == 2
+            and self.num_attention_heads in (16, 24)
+            and (
+                position_ids is None
+                or tuple(position_ids.shape) in ((1, x.shape[1]), (3, 1, x.shape[1]))
+            )
+        ):
+            return False
+        index_keys = cache.index_keys
+        index_positions = cache.index_position_ids
+        if (
+            index_keys is None
+            or index_positions is None
+            or index_keys.shape[1] != cache.offset
+            or index_positions.shape[-1] != cache.offset
+        ):
+            return False
+        indexer = self.indexer
+        return (
+            cache.offset >= qsa_nax._sparse_qsa_min_ctx()
+            and indexer.compress_ratio == 4
+            and indexer.block_topk == 512
+            and (cache.offset + 1) // indexer.compress_ratio > indexer.block_topk
+        )
+
+    def _nax_sparse_verify(
+        self,
+        x: mx.array,
+        cache: QSAKVCache,
+        position_ids: Optional[mx.array],
+    ) -> mx.array:
+        """Non-row-exact Metal 4 NAX sparse QSA verify over 512 selected blocks."""
+        global _NAX_SPARSE_QSA_LOGGED
+        batch, length, _ = x.shape
+        indexer = self.indexer
+        past_len = cache.offset
+        n_last = past_len + length
+
+        if not _NAX_SPARSE_QSA_LOGGED:
+            _NAX_SPARSE_QSA_LOGGED = True
+            logger.info(
+                "Qwen4 Metal 4 NAX sparse QSA verify engaged (M=%d, past=%d)",
+                length,
+                past_len,
+            )
+
+        stacked_out = self._nax_qkv_index_project(x)
+        if stacked_out is not None:
+            q_out, k_out, v_out, projected = stacked_out
+        else:
+            q_out, k_out, v_out = _VERIFIER._linears(
+                (self.q_proj, self.k_proj, self.v_proj), x
+            )
+            projected = _target_verify_linear(indexer.index_qk_proj, x)
+
+        if position_ids is None:
+            index_positions = indexer._default_position_ids(batch, past_len, length)
+            rope_positions = mx.tile(
+                mx.expand_dims(mx.arange(past_len, past_len + length), axis=0),
+                (3, 1, 1),
+            )
+        else:
+            index_positions = rope_positions = position_ids
+
+        if self._prep_ready(q_out, rope_positions.ndim):
+            q_2d = q_out.reshape(length, -1)
+            queries, new_keys = self._prep_qk(
+                q_2d, k_out.reshape(length, -1), rope_positions
+            )
+            values = v_out.reshape(
+                batch, length, self.num_key_value_heads, -1
+            ).transpose(0, 2, 1, 3)
+            keys, values = cache.update_and_fetch(new_keys, values)
+            gate = None
+            gate_q = q_out
+        else:
+            queries, keys, values, gate, _ = self._prepare_projected_qkv(
+                q_out, k_out, v_out, cache, position_ids, None, None
+            )
+            gate = mx.sigmoid(gate)
+            gate_q = None
+
+        projected = projected.reshape(
+            batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim
+        )
+        index_queries = indexer.q_layernorm(
+            projected[:, :, : indexer.n_heads]
+        ).transpose(0, 2, 1, 3)
+        cache.update_indexer(
+            projected[:, :, indexer.n_heads :].squeeze(2), index_positions
+        )
+        index_queries = indexer._apply_rope(index_queries, index_positions)
+        raw_pooled_keys = cache.pooled_indexer_keys(
+            indexer.compress_ratio,
+            indexer.k_layernorm,
+            indexer._apply_rope,
+            cache_tag=indexer,
+        )
+
+        selected_blocks = decode_block_selection_scores_blocks(
+            index_queries,
+            raw_pooled_keys,
+            head_dim=indexer.head_dim,
+            past_len=past_len,
+            compress_ratio=indexer.compress_ratio,
+            block_topk=indexer.block_topk,
+        )
+        if selected_blocks is None:
+            max_blocks = n_last // indexer.compress_ratio
+            pooled_keys = mx.expand_dims(
+                raw_pooled_keys[:, :max_blocks], axis=1
+            ).astype(mx.float32)
+            scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
+                0, 1, 3, 2
+            )
+            scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(
+                indexer.head_dim
+            )
+            complete = (
+                past_len + mx.arange(1, length + 1, dtype=mx.int32)
+            ) // indexer.compress_ratio
+            valid = mx.arange(max_blocks, dtype=mx.int32)[None, :] < complete[:, None]
+            scores = mx.where(valid[None], scores, -mx.inf)
+            selected_blocks = mx.sort(
+                mx.argpartition(scores, kth=-indexer.block_topk, axis=-1)[
+                    ..., -indexer.block_topk :
+                ].astype(mx.int32),
+                axis=-1,
+            )
+
+        output = nax_sparse_gqa_verify(
+            queries,
+            keys[..., :n_last, :],
+            values[..., :n_last, :],
+            selected_blocks,
+            q_offset=past_len,
+            scale=self.scale,
+            gate_q=gate_q,
+        )
+        if output is None:
+            # Defensive fallback (cache already updated): attend selected blocks + causal tail directly.
+            ratio = indexer.compress_ratio
+            row_idx = past_len + mx.arange(length, dtype=mx.int32)
+            complete = (row_idx + 1) // ratio
+            sel_tok = (
+                selected_blocks[..., None] * ratio
+                + mx.arange(ratio, dtype=mx.int32)
+            ).reshape(batch, length, indexer.block_topk * ratio)
+            tail = complete[None, :, None] * ratio + mx.arange(ratio - 1, dtype=mx.int32)
+            tail_valid = tail < (row_idx + 1)[None, :, None]
+            sel_all = mx.concatenate([sel_tok, mx.where(tail_valid, tail, 0)], axis=-1)
+            valid = mx.concatenate(
+                [mx.ones(sel_tok.shape, dtype=mx.bool_), tail_valid], axis=-1
+            )
+            gather = sel_all.reshape(batch, 1, length * sel_all.shape[-1], 1)
+            sk = mx.take_along_axis(keys[..., :n_last, :], gather, axis=2)
+            sv = mx.take_along_axis(values[..., :n_last, :], gather, axis=2)
+            kv_h = self.num_key_value_heads
+            sel_w = sel_all.shape[-1]
+            sk = sk.reshape(batch, kv_h, length, sel_w, self.head_dim).transpose(0, 2, 1, 3, 4).reshape(batch * length, kv_h, sel_w, self.head_dim)
+            sv = sv.reshape(batch, kv_h, length, sel_w, self.head_dim).transpose(0, 2, 1, 3, 4).reshape(batch * length, kv_h, sel_w, self.head_dim)
+            output = mx.fast.scaled_dot_product_attention(
+                queries.transpose(0, 2, 1, 3).reshape(batch * length, -1, 1, self.head_dim),
+                sk,
+                sv,
+                scale=self.scale,
+                mask=valid.reshape(batch * length, 1, 1, sel_w),
+            ).reshape(batch, length, -1, self.head_dim)
+            if gate is None:
+                gate = mx.sigmoid(
+                    q_out.reshape(batch, length, self.num_attention_heads, 2, -1)[:, :, :, 1]
+                ).reshape(batch, length, -1)
+            output = output.reshape(batch, length, -1) * gate
+        elif gate is not None:
+            output = output.reshape(batch, length, -1) * gate
+        else:
+            output = output.reshape(batch, length, -1)
+        return _VERIFIER._linear(self.o_proj, output)
+
     def _row_exact_masked_verify_eligible(
         self,
         x: mx.array,
@@ -3156,7 +3513,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         windows keep the path below, which already selects with the decode
         kernel and runs MLX's SDPA (same bits, faster below ~16K keys)."""
 
-        if not (target_verify and _row_exact_verify_armed()):
+        if not (
+            target_verify
+            and (_row_exact_verify_armed() or (hc_fused.nax_verify_enabled() and is_verify_armed()))
+        ):
             return False
         causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
         if not (
@@ -3412,6 +3772,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         index_keys = cache.index_keys
         index_positions = cache.index_position_ids
         width = cache.index_offset
+        tails = cache.ragged_tails() if isinstance(cache, BatchQSAKVCache) else None
         if (
             index_keys is None
             or index_positions is None
@@ -3429,9 +3790,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         # Below the crossover every row is plain causal attention, which the
         # dense path already runs without a sparse mask.
         ratio, topk = self.indexer.compress_ratio, self.indexer.block_topk
+        row_tails = tails if tails is not None else [0] * batch
         if not any(
             (width - pad - tail + length) // ratio > topk
-            for pad, tail in zip(paddings, tails)
+            for pad, tail in zip(paddings, row_tails)
         ):
             return None
         return paddings
@@ -3473,19 +3835,49 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         batch, length, _ = x.shape
         indexer = self.indexer
         ratio = indexer.compress_ratio
-        projected = (
-            _target_verify_linear(indexer.index_qk_proj, x)
-            if target_verify
-            else indexer.index_qk_proj(x)
-        ).reshape(batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim)
+        c3_on = (
+            qsa_nax._sparse_qsa_nax_enabled()
+            and isinstance(cache, (QSAKVCache, BatchQSAKVCache))
+            and int(getattr(cache, "index_offset", getattr(cache, "offset", 0))) >= qsa_nax._sparse_qsa_min_ctx()
+        )
+        stacked_out = None
+        if (
+            c3_on
+            and target_verify
+            and is_verify_armed()
+            and not _row_exact_verify_armed()
+            and qsa_nax.nax_available()
+        ):
+            stacked_out = self._nax_qkv_index_project(x)
+        if stacked_out is not None:
+            q_proj_output, keys, values, projected = stacked_out
+            projected = projected.reshape(
+                batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim
+            )
+        else:
+            projected = (
+                _target_verify_linear(indexer.index_qk_proj, x)
+                if target_verify
+                else indexer.index_qk_proj(x)
+            ).reshape(batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim)
+            q_proj_output, keys, values = (
+                _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
+                if target_verify
+                else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
+            )
+
         index_positions = (
             position_ids
             if position_ids is not None
             else indexer._default_position_ids(batch, cache.offset, length)
         )
-        cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), index_positions)
+        cache.update_indexer(
+            projected[:, :, indexer.n_heads :].squeeze(2), index_positions
+        )
         index_queries = indexer._apply_rope(
-            indexer.q_layernorm(projected[:, :, : indexer.n_heads]).transpose(0, 2, 1, 3),
+            indexer.q_layernorm(projected[:, :, : indexer.n_heads]).transpose(
+                0, 2, 1, 3
+            ),
             index_positions,
         )
         pooled = cache.pooled_indexer_rows(
@@ -3494,12 +3886,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             indexer.k_layernorm,
             indexer._apply_rope,
             cache_tag=indexer,
-        )
-
-        q_proj_output, keys, values = (
-            _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
-            if target_verify
-            else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
         )
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
             q_proj_output,
@@ -3510,6 +3896,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             None,
             None,
         )
+        width = cache.index_offset
 
         tails = cache.ragged_tails() or [0] * batch
         output = (
@@ -3522,7 +3909,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 keys,
                 values,
                 paddings,
-                cache.index_offset,
+                width,
                 compress_ratio=ratio,
                 block_topk=indexer.block_topk,
                 scale=self.scale,
@@ -3538,9 +3925,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
 
         # Each query sees its row's tokens up to itself.
-        width = cache.index_offset
+        row_tails = tails if tails is not None else [0] * batch
         visible = mx.array(
-            [width - pad - tail - length + 1 for pad, tail in zip(paddings, tails)],
+            [width - pad - tail - length + 1 for pad, tail in zip(paddings, row_tails)],
             dtype=mx.int32,
         )[:, None] + mx.arange(length, dtype=mx.int32)[None]
         tokens, valid = batched_causal_block_selection(
@@ -3684,6 +4071,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             if x.shape[1] > 1:
                 cache._omlx_last_prefill_gathered = True
             return self._row_exact_gathered_verify(x, cache, position_ids)
+
+        if self._nax_sparse_verify_eligible(
+            x, mask, cache, position_ids, position_embeddings, target_verify
+        ):
+            cache._omlx_last_prefill_gathered = True
+            return self._nax_sparse_verify(x, cache, position_ids)
 
         if self._gathered_text_verify_eligible(
             x,
@@ -4194,28 +4587,46 @@ class Qwen4ExpGatedResidual(nn.Module):
         # block_inject_weight) then returns (mixed, written).
         if write is not None:
             fused = None
-            if hc_fused.write_enabled() and hc_fused.compatible(self, hyper_input):
-                fused = hc_fused.fused_forward(self, hyper_input, write)
-            elif not target_verify and hc_fused.prefill_compatible(self, hyper_input):
-                fused = hc_fused.prefill_forward(self, hyper_input, write)
-            elif (
+            if (
                 target_verify
                 and is_verify_armed()
+                and not _row_exact_verify_armed()
                 and hc_fused.write_enabled()
-                and hc_fused.prefill_compatible(self, hyper_input)
+                and hc_fused.nax_verify_compatible(self, hyper_input)
             ):
-                fused = hc_fused.verify_forward(self, hyper_input, write)
-            elif hc_fused.write_enabled() and hc_fused.dense_compatible(
-                self, hyper_input
-            ):
-                fused = hc_fused.dense_forward(
-                    self, hyper_input, write, target_verify=target_verify
-                )
+                fused = hc_fused.nax_verify_forward(self, hyper_input, write)
+            if fused is None:
+                if hc_fused.write_enabled() and hc_fused.compatible(self, hyper_input):
+                    fused = hc_fused.fused_forward(self, hyper_input, write)
+                elif not target_verify and hc_fused.prefill_compatible(self, hyper_input):
+                    fused = hc_fused.prefill_forward(self, hyper_input, write)
+                elif (
+                    target_verify
+                    and is_verify_armed()
+                    and hc_fused.write_enabled()
+                    and hc_fused.prefill_compatible(self, hyper_input)
+                ):
+                    fused = hc_fused.verify_forward(self, hyper_input, write)
+                elif hc_fused.write_enabled() and hc_fused.dense_compatible(
+                    self, hyper_input
+                ):
+                    fused = hc_fused.dense_forward(
+                        self, hyper_input, write, target_verify=target_verify
+                    )
             if fused is not None:
                 return fused
             hyper_input = _hc_write(hyper_input, *write)
             out = self(hyper_input, target_verify=target_verify)
             return out if "block_inject_weight" in self else (out, hyper_input)
+        if (
+            target_verify
+            and is_verify_armed()
+            and not _row_exact_verify_armed()
+            and hc_fused.nax_verify_compatible(self, hyper_input)
+        ):
+            fused = hc_fused.nax_verify_forward(self, hyper_input)
+            if fused is not None:
+                return fused
         if hc_fused.compatible(self, hyper_input):
             fused = hc_fused.fused_forward(self, hyper_input)
             if fused is not None:

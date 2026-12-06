@@ -171,6 +171,25 @@ def test_partial_shared_row_tiles_equal_serial(rows, dtype, grouped, monkeypatch
         assert _bit_equal(output, expected)
 
 
+@pytest.mark.parametrize("device_name", ["Apple M5 Pro", "Apple M5 Max"])
+@pytest.mark.parametrize("rows", [3, 4, 5, 6, 7, 8, 16])
+def test_m5_vocab_verify_matches_serial(monkeypatch, device_name, rows):
+    k, n = 2048, 256
+    monkeypatch.setattr(row_exact_qmv, "_M5_PRO_VOCAB_SHAPE", (n, k))
+    monkeypatch.setattr(mx, "device_info", lambda: {"device_name": device_name})
+    linear = _linear(k, n, 6, 64, seed=rows)
+    linear.scales = linear.scales.astype(mx.bfloat16)
+    linear.biases = linear.biases.astype(mx.bfloat16)
+    x = mx.random.normal((1, rows, k)).astype(mx.bfloat16)
+    monkeypatch.setenv("OMLX_QWEN4_M5_NAX_UNIFIED", "0")
+    assert row_exact_qmv._verified_vocab_plan(linear, x, rows) is None
+    monkeypatch.setenv("OMLX_QWEN4_M5_NAX_UNIFIED", "1")
+    if rows in (6, 8):
+        # Negative-M micro-probe regressions pruned from _M5_PRO_VOCAB_TILES.
+        assert row_exact_qmv._verified_vocab_plan(linear, x, rows) is None
+    assert _bit_equal(row_exact_qmv.quantized_linear(linear, x), _serial(linear, x))
+
+
 def test_partial_row_tile_plan_reads_current_weights():
     linear = _linear(2560, 65536, 8, 64, seed=7)
     x = mx.random.normal((1, 7, 2560)).astype(mx.bfloat16)
