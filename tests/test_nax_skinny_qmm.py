@@ -75,7 +75,11 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
         assert vq._verify_route(M, 6144, 5120, 8, 64, bf16) != "skinny"
     # On NAX GPUs, v0.8.8 (#6083) routes 6..16 rows matching stock_qmv_nax to None.
     assert vq._verify_route(4, 2048, 248320, 8, 128, bf16) == "vk"
+    monkeypatch.setenv("OMLX_QWEN4_M5_NAX_UNIFIED", "0")
     assert vq._verify_route(17, 2048, 248320, 8, 128, bf16) is None
+    monkeypatch.setenv("OMLX_QWEN4_M5_NAX_UNIFIED", "1")
+    assert vq._verify_route(17, 2048, 248320, 8, 128, bf16) == "skinny"
+    monkeypatch.delenv("OMLX_QWEN4_M5_NAX_UNIFIED", raising=False)
     assert nsq.split(248320, 8, True) == 8
     assert nsq.split(248320, 8, False) == 4
     # 9..16 rows replace mma only; narrower outputs keep stock's exact-code path.
