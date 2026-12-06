@@ -2,11 +2,11 @@
 
 This branch (**`stereosurfer-qwen4-loop-mtp`**) packages StereoSurfer's complete Qwen4 optimization stack on top of [`jundot/omlx`](https://github.com/jundot/omlx) (Apache License 2.0): upstream-merged SSD PLE batching, `affine4` QSA KV quantization, prefix-cache tail promotion, draft `#6017` recurrent-depth Looped execution (including LoRA projection sites), optional `LoopCD-Hidden`, **Bit-Exact Lightning MTP**, and **40L + 72L Looped Bit-Exact `DFlash2`**.
 
-> **Attribution & License:** Derived from `jundot/omlx` (`origin/main` @ `546aa68`, Apache-2.0; retain root `LICENSE`), integrating draft [PR #6017](https://github.com/jundot/omlx/pull/6017) (including `@cropduster`'s `9194a2e9` LoRA pairs), [Jason Titus's `Looped-Qwen4-35B-A3B`](https://github.com/jasontitus/loopedqwen) (`sliderforthewin/Looped-Qwen4-35B-A3B`, MIT), [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), and evaluated on [`dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp`](https://huggingface.co/dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp).
+> **Attribution & License:** Derived from `jundot/omlx` (`origin/main` @ `546aa68`, Apache-2.0; retain root `LICENSE`), integrating draft [PR #6017](https://github.com/jundot/omlx/pull/6017) (including `@cropduster`'s `9194a2e9` LoRA pairs), [Jason Titus's `Looped-Qwen4-35B-A3B`](https://github.com/jasontitus/loopedqwen) (`sliderforthewin/Looped-Qwen4-35B-A3B`, MIT), [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), consolidated Metal 4 NAX kernels and M5 tiles from upstream PRs/forks (`jundot/omlx#5994`, `#6026`, `#5935`, `#5943`, `#5956`, `#6032`, `#6049` and `arniwesth/omlx#1`, `#3`, `#4`, `#5`), and evaluated on [`dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp`](https://huggingface.co/dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp).
 
 ---
 
-## Included Patch Stack (`origin/main@546aa68` [includes merged `#6021` `ae58f5f7`] + 6 Feature/Fix Commits)
+## Included Patch Stack (`origin/main@546aa68` [includes merged `#6021` `ae58f5f7`] + 8 Feature/Fix Groups)
 
 1. **`df9b7e2`** ([`jundot/omlx#6015`](https://github.com/jundot/omlx/pull/6015), PR head `5efc370`): `affine4` / `affine8` KV cache quantization support on Qwen4 QSA layers, plus `batched_rows_attention` guard for `BatchQSAQuantizedKVCache`.
 2. **`1ba3a16`** ([`jundot/omlx#6023`](https://github.com/jundot/omlx/pull/6023)): Prefix-cache boundary tail promotion (`8.93×` faster repeat TTFT, `0 B` extra SSD on one-off prompts).
@@ -16,6 +16,8 @@ This branch (**`stereosurfer-qwen4-loop-mtp`**) packages StereoSurfer's complete
 4. **`1eee2b7`**: Optional **`LoopCD-Hidden`** runtime control (`loop_cd_omega`, `loop_cd_ref` in `ModelSettings` / `EnginePool` / `model_profiles`), per-request non-thinking gating, and **72L `affine4` QSA compatibility** (`BatchQSAQuantizedKVCache` prefill pricing + `Qwen4ExpAdapter.serves() -> False`; `628 passed, 6 skipped`).
 5. **`4c652e7`**: Absorbed `#6017` LoRA pairs (`9194a2e9`, e.g., `Qwen3.8-Flash-Next` 700 LoRA sites) with `row_exact=True` MTP verify parity, `sushi_compat` guard, and `#6065` looped PLE scheduling (`899 passed, 6 skipped`).
 6. **`8bc243a`**: **72L Looped + Bit-Exact `DFlash2`** (`capture_layer_ids` / `draft_capture` across prelude, pass-0 boundary, final core pass `p == T - 1`, and coda; `183 passed` across `test_mlx_vlm_qwen4_exp_compat.py` + `test_dflash_batched.py`).
+7. **`987dcf9..443f552`**: **Skinny NAX 8-bit & Batched Verify Prerequisites** — 8-bit `group_size=128` skinny QMM (`7..8`-row verify), batched MoE verify/decode acceleration, `DFlash` prefill seed capture bounding (`#5901`), and opt-in `OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY=1` (`verify_rows >= 6`).
+8. **`1fcb906`**: **Consolidated M5 Max Metal 4 NAX Stack (`OMLX_QWEN4_M5_NAX_UNIFIED=1`, default ON)** — Expert-deduplicated MoE NAX verify (`arniwesth/omlx#1`), 3-launch NAX HC verify (`arniwesth/omlx#3`), leak-free batched-only GDN sigmoid mega-kernel (`batch * Hv >= 60`, `arniwesth/omlx#4/#5`), `>= 16384` sparse-only QSA NAX (`sparse_gqa_attention` + `sparse_gqa_attention_batched`, `arniwesth/omlx#4/#5`, `jundot/omlx#6049`), short MoE sorted QMV (`jundot/omlx#6032`), and pruned positive-only M5 row-exact tiles (`jundot/omlx#5943/#5956/#5935`).
 
 ---
 
@@ -111,5 +113,37 @@ Verified across the `131,072`-token `qsa_fast.py` block-select boundary using 5-
 - **Smoke parity & gating:** 100% bit-exact `No-MTP` vs `MTP` (`629`/`1024` tok; `64.9/65.2 → 110.7/102.3 tok/s`, `74.71%` accept), 100% SHA-256 non-thinking gate parity (`ω=0.15` vs `ω=0.0`), and `c=2` mixed batch verified (`83.16%` accept).
 - **`LiveCodeBench v6 Hard 33` (`c=4`, `temp=0.0`, 32K cap):** `9/33` (`27.3%`), `21/33` cap hits, `110.24 tok/s`, `30.833 GiB` peak (`77.46%` accept) vs `ω=0.0` `10/33`, `19/33` cap hits (McNemar `p=1.0`, `+1/-2`).
 - **Default recommendation:** Keep `loop_cd_omega=0.0` as default; leave `loop_cd_omega` / `loop_cd_ref` as opt-in runtime controls.
+
+### 6. Consolidated M5 Max Metal 4 NAX Stack (`mlx 0.33.0+gdn5074`)
+- **Default (`OMLX_QWEN4_M5_NAX_UNIFIED=1`, default ON, 0 env vars):** Keeps single-request (`c=1`) output **100% SHA-256 bit-exact** across 72L/40L and 16K/32K while automatically engaging the full Metal 4 NAX stack for concurrent batches and `>= 16K` sparse QSA. Opt out with `OMLX_QWEN4_M5_NAX_UNIFIED=0`.
+- **Single-Row Fast (`OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY=1`):** Opt-in switch additionally routes `c=1` verify (`M=8`) to NAX (`b=8` gains `+19.64%`–`+25.17%` at `c=1` over baseline, `+20.26%`–`+29.87%` over default; short `c=1` tokens differ in FP rounding while math `<boxed>2418</boxed>` and Python AST checks pass; `16K/32K` `c=1` remains SHA-256 exact).
+
+#### Short/Medium (`72L` & `40L`, `DFlash2 b=4 / b=8`)
+| Scenario | Mode | `c=1` Non-Think | `c=1` Think | `c=4` Non-Think | `c=4` Think | `c=1` SHA-256 | Peak RAM |
+|---|---|---:|---:|---:|---:|---|---:|
+| **`72L b=8`** | Baseline (`UNIFIED=0`) | `82.27` | `135.44` | `138.15` | `125.82` | baseline | `22.591 GiB` |
+| **`72L b=8`** | **Default (0 env)** | `79.17` | `134.75` | **`163.71 (+18.50%)`** | **`162.42 (+29.09%)`** | **4/4 exact** | `22.969 GiB` |
+| **`72L b=8`** | **Single-Row Fast** | **`102.82 (+24.99%)`** | **`162.05 (+19.64%)`** | **`170.18 (+23.18%)`** | **`167.98 (+33.51%)`** | FP-diff (valid) | `22.969 GiB` |
+| **`72L b=4`** | Baseline (`UNIFIED=0`) | `107.75` | `132.78` | `153.20` | `142.59` | baseline | `22.755 GiB` |
+| **`72L b=4`** | **Default (0 env)** | `93.22` | `118.87` | **`182.39 (+19.05%)`** | **`174.46 (+22.35%)`** | **4/4 exact** | `22.908 GiB` |
+| **`72L b=4`** | **Single-Row Fast** | `100.04` | `133.91` | **`193.22 (+26.12%)`** | **`175.36 (+22.98%)`** | FP-diff (valid) | `22.928 GiB` |
+| **`40L b=8`** | Baseline (`UNIFIED=0`) | `153.55` | `214.23` | `216.11` | `208.27` | baseline | `22.077 GiB` |
+| **`40L b=8`** | **Default (0 env)** | `150.68` | `215.22` | **`279.73 (+29.44%)`** | **`249.31 (+19.71%)`** | **4/4 exact** | `22.180 GiB` |
+| **`40L b=8`** | **Single-Row Fast** | **`192.21 (+25.17%)`** | **`266.75 (+24.51%)`** | **`276.02 (+27.72%)`** | **`261.31 (+25.47%)`** | FP-diff | `22.180 GiB` |
+| **`40L b=4`** | Baseline (`UNIFIED=0`) | `191.50` | `225.38` | `282.71` | `298.03` | baseline | `22.155 GiB` |
+| **`40L b=4`** | **Default (0 env)** | `177.19` | `193.69` | **`308.29 (+9.05%)`** | `291.19 (-2.30%)` | **4/4 exact** | `22.135 GiB` |
+| **`40L b=4`** | **Single-Row Fast** | `185.97` | `206.72` | `306.07 (+8.26%)` | `272.22 (-8.66%)` | FP-diff | `22.135 GiB` |
+
+#### Long Context (`16K / 32K`, `DFlash2 b=8`)
+| Context | Mode | `c=1` Prefill (TTFT) | `c=1` Decode | `c=1` SHA-256 | `c=2` Agg (`per-req tok/s`) | Peak (`c1 / c2`) |
+|---|---|---:|---:|---|---:|---:|
+| **`16K`** | Baseline (`UNIFIED=0`) | `4619.4` (`3.907s`) | `57.79` | baseline | `23.38` (`[22.47, 53.38]`) | `23.790 / 23.768 GiB` |
+| **`16K`** | **Default (0 env)** | **`6076.8 (+31.55%)`** (`2.970s`) | `58.78` (`+1.71%`) | **exact** | **`27.34 (+16.94%)`** (`[25.35, 65.98]`) | `23.790 / 23.768 GiB` |
+| **`16K`** | **Single-Row Fast** | `5905.8` (`+27.85%`) | **`64.26 (+11.20%)`** | **exact** | `24.91` (`+6.54%`) | `23.790 / 23.768 GiB` |
+| **`32K`** | Baseline (`UNIFIED=0`) | `4862.0` (`7.418s`) | `55.01` | baseline | `15.16` (`[15.61, 63.78]`) | `24.101 / 24.270 GiB` |
+| **`32K`** | **Default (0 env)** | `4756.8` (`-2.16%`) | `52.10` (`-5.29%`) | **exact** | `14.84` (`-2.11%`) | `24.101 / 24.270 GiB` |
+| **`32K`** | **Single-Row Fast** | `4881.7` (`+0.41%`) | **`63.16 (+14.82%)`** | **exact** | `10.19`* (`[26.68, 75.05]`, wall `-2.55%`) | `24.101 / 24.247 GiB` |
+
+> *In `32K c=2` Single-Row Fast, request 0 naturally early-stopped at 44 completion tokens (`finish_reason: stop` vs 123 in baseline), reducing aggregate tokens/wall despite higher per-request decode speeds (`[26.68, 75.05]` vs `[15.61, 63.78] tok/s`) and `-2.55%` shorter wall time.*
 
 > **Disclosures:** Benchmarks above ran on a 4-bit uncensored checkpoint (`dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp`) rather than upstream FP8 weights. The 183-task accuracy table ran at default `loop_cd_omega=0.0`, while optional `LoopCD-Hidden` (`ω=0.15`) runtime control is implemented in `1eee2b7` and evaluated above.
