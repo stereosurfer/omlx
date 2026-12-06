@@ -66,6 +66,7 @@ class LoopAdapter:
         self.mixer_source = str(meta["mixer_source"])
         self.s_hat_mode = str(meta["s_hat_mode"])
         self.delta_rms_match = bool(meta["delta_rms_match"])
+        self.sushi_compat = bool(meta.get("sushi_compat", False))
         self.loop_cd_omega = float(meta.get("loop_cd_omega", 0.0))
         self.loop_cd_ref = str(meta.get("loop_cd_ref", "first"))
         self.loop_cd_rms_mode = str(meta.get("loop_cd_rms_mode", "per_stream"))
@@ -86,12 +87,12 @@ class LoopAdapter:
             raise ValueError(f"unsupported s_hat_mode {self.s_hat_mode!r}")
         if self.num_passes < 2:
             raise ValueError("loop sidecar requires num_passes >= 2")
-        lora = [k for k in weights if k.endswith((".a_t", ".b_eff_t"))]
-        if lora:
-            raise ValueError(
-                f"loop sidecar carries {len(lora)} LoRA tensors; LoRA pairs "
-                "are not supported yet"
-            )
+        self.lora_prefixes = {
+            key.rsplit(".", 1)[0]
+            for key in weights
+            if key.endswith((".a_t", ".b_eff_t"))
+        }
+        self.dflash_bridges = bool(meta.get("has_dflash_bridges", False))
         self.signature = self._compute_signature(weights, meta)
 
     @staticmethod
@@ -116,6 +117,8 @@ class LoopAdapter:
         }
         if not bool(meta.get("loop_cd_rms_match", True)):
             payload["loop_cd_rms_match"] = False
+        if bool(meta.get("sushi_compat", False)):
+            payload["sushi_compat"] = True
         digest = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
@@ -204,7 +207,8 @@ class LoopAdapter:
         gs_tanh = w[f"pass.{pass_idx}.workspace_entry.gs_tanh"].astype(mx.float32)
         gm = w[f"pass.{pass_idx}.workspace_entry.gm"].astype(mx.float32)
         if self.delta_rms_match:
-            gm = mx.tanh(gm)
+            if not self.sushi_compat:
+                gm = mx.tanh(gm)
             delta = _rms_match(delta, af)
         out = af + gs_tanh * (s_hat - af) + gm * delta
         return out.reshape(*prefix, hc * d).astype(anchor.dtype)
@@ -241,11 +245,82 @@ class LoopAdapter:
         ].astype(mx.float32)
         gamma = w[f"pass.{pass_idx}.mixer.{layer_idx}.gamma"].astype(mx.float32)
         if self.delta_rms_match:
-            one_plus_dk = 1.0 + mx.tanh(one_plus_dk - 1.0)
-            gamma = mx.tanh(gamma)
+            if not self.sushi_compat:
+                one_plus_dk = 1.0 + mx.tanh(one_plus_dk - 1.0)
+                gamma = mx.tanh(gamma)
             delta = _rms_match(delta, x4)
         out = one_plus_dk * x4 + gamma * delta
         return out.reshape(*prefix, hc * d).astype(h.dtype)
+
+    def lora_delta(
+        self, prefix: str, x: mx.array, *, row_exact: bool = False
+    ) -> mx.array | None:
+        """``(x @ a_t) @ b_eff_t`` for ``prefix``, or None when absent."""
+        a = self.weights.get(f"{prefix}.a_t")
+        b = self.weights.get(f"{prefix}.b_eff_t")
+        if a is None or b is None:
+            return None
+        mid = _loop_matmul(x.astype(a.dtype), a, row_exact=row_exact)
+        delta = _loop_matmul(mid, b, row_exact=row_exact)
+        return delta.astype(x.dtype)
+
+    def core_lora(
+        self,
+        pass_idx: int,
+        layer_idx: int,
+        sub: str,
+        x: mx.array,
+        *,
+        row_exact: bool = False,
+    ) -> mx.array | None:
+        """Extra-pass Core LoRA for ``sub`` on layer ``layer_idx`` (pass >= 1)."""
+        return self.lora_delta(
+            f"pass.{pass_idx}.layers.{layer_idx}.{sub}", x, row_exact=row_exact
+        )
+
+    def coda_lora(
+        self,
+        layer_idx: int,
+        sub: str,
+        x: mx.array,
+        *,
+        row_exact: bool = False,
+    ) -> mx.array | None:
+        """Coda LoRA for ``sub`` on layer ``layer_idx``."""
+        return self.lora_delta(
+            f"coda.layers.{layer_idx}.{sub}", x, row_exact=row_exact
+        )
+
+    def lora_sites(self, scope: str) -> dict[int, set[str]]:
+        """``layer_idx -> {projection subkey, ...}`` carrying LoRAs in ``scope``."""
+        sites: dict[int, set[str]] = {}
+        core_prefixes = tuple(
+            f"pass.{p}.layers." for p in range(1, self.num_passes)
+        )
+        coda_prefix = "coda.layers."
+        for prefix in self.lora_prefixes:
+            if scope == "core":
+                split = next(
+                    (
+                        prefix[len(cp) :]
+                        for cp in core_prefixes
+                        if prefix.startswith(cp)
+                    ),
+                    None,
+                )
+            else:
+                split = (
+                    prefix[len(coda_prefix) :]
+                    if prefix.startswith(coda_prefix)
+                    else None
+                )
+            if not split:
+                continue
+            lid_s, _, sub = split.partition(".")
+            if not sub:
+                continue
+            sites.setdefault(int(lid_s), set()).add(sub)
+        return sites
 
     def apply_loop_cd(
         self,

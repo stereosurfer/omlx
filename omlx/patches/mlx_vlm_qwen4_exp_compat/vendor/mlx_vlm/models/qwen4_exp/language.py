@@ -5766,6 +5766,55 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return _hc_write(hyper_input, branch, injection_weights)
 
 
+_LOOP_LORA_SCOPE: ContextVar[Optional[tuple[str, int, bool]]] = ContextVar(
+    "qwen4_exp_loop_lora_scope", default=None
+)
+
+
+def _loop_lora_target(layer, sub: str):
+    """Resolve ``sub`` ("linear_attn.in_proj_qkv", "mlp.gate.lora_proj", ...)
+    to the module that emits the LoRA output on ``layer``.
+
+    ``mlp.gate.lora_proj`` rides on the router logits, so the target is the
+    router module itself; every other subkey names a projection module.
+    """
+    parts = ["mlp", "gate"] if sub.startswith("mlp.gate.") else sub.split(".")
+    parent = layer
+    for part in parts[:-1]:
+        parent = getattr(parent, part)
+    return parent, parts[-1]
+
+
+class _LoopLoraProj(nn.Module):
+    """Adds a pre-folded extra-pass LoRA on top of a projection or router."""
+
+    def __init__(self, base: nn.Module, adapter, kind: str, layer_idx: int, sub: str):
+        super().__init__()
+        self.base = base
+        self.adapter = adapter
+        self.kind = kind
+        self.layer_idx = layer_idx
+        self.sub = sub
+
+    def __call__(self, x, *args, **kwargs):
+        y = self.base(x, *args, **kwargs)
+        scope = _LOOP_LORA_SCOPE.get()
+        if scope is None or scope[0] != self.kind:
+            return y
+        pass_idx, row_exact = scope[1], scope[2]
+        if self.kind == "core":
+            if pass_idx < 1:
+                return y
+            delta = self.adapter.core_lora(
+                pass_idx, self.layer_idx, self.sub, x, row_exact=row_exact
+            )
+        else:
+            delta = self.adapter.coda_lora(
+                self.layer_idx, self.sub, x, row_exact=row_exact
+            )
+        return y if delta is None else y + delta
+
+
 class Qwen4ExpModel(nn.Module):
     def __init__(self, config: TextConfig):
         super().__init__()
@@ -5810,6 +5859,31 @@ class Qwen4ExpModel(nn.Module):
                 f"loop core [{loop.core_start}, {loop.core_end}) outside "
                 f"{n} layers"
             )
+        installed = 0
+        for kind in ("core", "coda"):
+            for layer_idx, subs in loop.lora_sites(kind).items():
+                layer = self.layers[layer_idx]
+                for sub in sorted(subs):
+                    parent, leaf = _loop_lora_target(layer, sub)
+                    base = getattr(parent, leaf)
+                    if isinstance(base, _LoopLoraProj):
+                        base = base.base
+                    setattr(
+                        parent,
+                        leaf,
+                        _LoopLoraProj(base, loop, kind, layer_idx, sub),
+                    )
+                    installed += 1
+        if installed:
+            logger.info(
+                "Attached %d loop LoRA sites (core passes 1..%d, coda)%s",
+                installed,
+                loop.num_passes - 1,
+                "; sidecar also carries dflash bridges, which the MLX runtime "
+                "does not use"
+                if loop.dflash_bridges
+                else "",
+            )
         self.loop = loop
         self._omlx_loop_signature = loop.signature
 
@@ -5826,6 +5900,7 @@ class Qwen4ExpModel(nn.Module):
         eager,
         defer_write,
         flush_write: bool = True,
+        lora_scope: Optional[tuple[str, int, bool]] = None,
     ):
         fa_cache = next(
             (c for layer, c in zip(layers, caches) if not layer.is_linear), None
@@ -5848,17 +5923,21 @@ class Qwen4ExpModel(nn.Module):
         write = None
         for index, (layer, layer_cache) in enumerate(zip(layers, caches)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask
-            h = layer(
-                h,
-                inputs,
-                mask=layer_mask,
-                cache=layer_cache,
-                position_ids=position_ids,
-                gdn_sink=gdn_sink,
-                target_verify=target_verify,
-                write=write,
-                defer_write=defer_write,
-            )
+            token = _LOOP_LORA_SCOPE.set(lora_scope)
+            try:
+                h = layer(
+                    h,
+                    inputs,
+                    mask=layer_mask,
+                    cache=layer_cache,
+                    position_ids=position_ids,
+                    gdn_sink=gdn_sink,
+                    target_verify=target_verify,
+                    write=write,
+                    defer_write=defer_write,
+                )
+            finally:
+                _LOOP_LORA_SCOPE.reset(token)
             if defer_write:
                 h, write = h[0], h[1:]
             if eager and (
@@ -5965,6 +6044,19 @@ class Qwen4ExpModel(nn.Module):
         ssm_mask_override = (
             mask if isinstance(mask, mx.array) and mask.ndim == 2 else None
         )
+        if inputs is not None and self._ple_layer_ids:
+            for index in self._ple_layer_ids:
+                ple_embed = self.layers[index]["ple"].ple_embedding
+                if index < cs:
+                    ple_embed.schedule_host_inputs(inputs, cache[index])
+                elif index < ce:
+                    core_off = index - cs
+                    for p in range(T):
+                        ple_embed.schedule_host_inputs(
+                            inputs, core_caches[p][core_off]
+                        )
+                else:
+                    ple_embed.schedule_host_inputs(inputs, coda_cache[index - ce])
 
         hidden_states = self._run_loop_segment(
             hidden_states,
@@ -6029,17 +6121,21 @@ class Qwen4ExpModel(nn.Module):
                         p, cs + index, out, m_prev, row_exact=row_exact
                     )
                 layer_mask = ssm_mask if layer.is_linear else fa_mask
-                out = layer(
-                    out,
-                    inputs,
-                    mask=layer_mask,
-                    cache=layer_cache,
-                    position_ids=position_ids,
-                    gdn_sink=gdn_sink,
-                    target_verify=target_verify,
-                    write=write,
-                    defer_write=defer_write,
-                )
+                token = _LOOP_LORA_SCOPE.set(("core", p, row_exact))
+                try:
+                    out = layer(
+                        out,
+                        inputs,
+                        mask=layer_mask,
+                        cache=layer_cache,
+                        position_ids=position_ids,
+                        gdn_sink=gdn_sink,
+                        target_verify=target_verify,
+                        write=write,
+                        defer_write=defer_write,
+                    )
+                finally:
+                    _LOOP_LORA_SCOPE.reset(token)
                 if defer_write:
                     out, write = out[0], out[1:]
                 if eager and (
@@ -6076,6 +6172,7 @@ class Qwen4ExpModel(nn.Module):
             eager,
             defer_write,
             flush_write=False,
+            lora_scope=("coda", 0, row_exact),
         )
 
         mixed = None

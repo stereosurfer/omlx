@@ -3697,3 +3697,202 @@ def test_scheduler_loop_cd_prefix_cache_bypass_and_think_stamp():
     sched._stamp_loop_cd_thinking([c_qsa], req_think)
     assert c_qsa._loop_cd_thinking is True
 
+
+def test_loop_adapter_lora_pairs_row_exact_and_wrapper():
+    from mlx_vlm.models.qwen4_exp.loop import LoopAdapter
+
+    d, rank = 8, 2
+    mx.random.seed(19)
+    a = (mx.random.normal((d, rank)) * 0.2).astype(mx.bfloat16)
+    b = (mx.random.normal((rank, d)) * 0.2).astype(mx.bfloat16)
+    weights = {
+        "pass.1.layers.0.mlp.shared_expert.down_proj.a_t": a,
+        "pass.1.layers.0.mlp.shared_expert.down_proj.b_eff_t": b,
+        "coda.layers.1.mlp.gate.lora_proj.a_t": a,
+        "coda.layers.1.mlp.gate.lora_proj.b_eff_t": b,
+    }
+    meta = {
+        "num_passes": 2,
+        "core_start": 0,
+        "core_end": 1,
+        "hc_count": 1,
+        "hidden_size": d,
+        "mixer_layers": [],
+        "mixer_source": "core_exit",
+        "s_hat_mode": "mul_ref_rms",
+        "delta_rms_match": False,
+        "has_dflash_bridges": True,
+    }
+    adapter = LoopAdapter(weights, meta)
+    assert adapter.dflash_bridges is True
+    assert adapter.lora_sites("core") == {0: {"mlp.shared_expert.down_proj"}}
+    assert adapter.lora_sites("coda") == {1: {"mlp.gate.lora_proj"}}
+
+    x = (mx.random.normal((1, 4, d)) * 0.5).astype(mx.bfloat16)
+    row_outs = [
+        adapter.core_lora(1, 0, "mlp.shared_expert.down_proj", x[:, r : r + 1], row_exact=False)
+        for r in range(4)
+    ]
+    seq_ref = mx.concatenate(row_outs, axis=1)
+    ver_out = adapter.core_lora(
+        1, 0, "mlp.shared_expert.down_proj", x, row_exact=True
+    )
+    mx.eval(seq_ref, ver_out)
+    assert mx.array_equal(seq_ref.view(mx.uint16), ver_out.view(mx.uint16)).item()
+    assert adapter.core_lora(0, 0, "mlp.shared_expert.down_proj", x) is None
+
+    base = nn.Linear(d, d, bias=False)
+    wrapped = qwen4_language._LoopLoraProj(
+        base, adapter, "core", 0, "mlp.shared_expert.down_proj"
+    )
+    tok0 = qwen4_language._LOOP_LORA_SCOPE.set(("core", 0, False))
+    try:
+        y_pass0 = wrapped(x)
+    finally:
+        qwen4_language._LOOP_LORA_SCOPE.reset(tok0)
+    tok1 = qwen4_language._LOOP_LORA_SCOPE.set(("core", 1, True))
+    try:
+        y_pass1 = wrapped(x)
+    finally:
+        qwen4_language._LOOP_LORA_SCOPE.reset(tok1)
+    y_base = base(x)
+    mx.eval(y_pass0, y_pass1, y_base)
+    assert mx.array_equal(y_pass0.view(mx.uint16), y_base.view(mx.uint16)).item()
+    assert not mx.array_equal(y_pass1.view(mx.uint16), y_base.view(mx.uint16)).item()
+
+
+def test_loop_adapter_sushi_compat_skips_double_tanh():
+    from mlx_vlm.models.qwen4_exp.loop import LoopAdapter
+
+    hc, d = 2, 4
+    w = {
+        "workspace_entry.norm_s.weight": mx.zeros((hc, d), dtype=mx.float32),
+        "workspace_entry.norm_a.weight": mx.zeros((hc, d), dtype=mx.float32),
+        "workspace_entry.entry_a_t": mx.ones((2 * hc * d, 2), dtype=mx.float32) * 0.1,
+        "workspace_entry.entry_b_t": mx.ones((2, hc * d), dtype=mx.float32) * 0.2,
+        "pass.1.workspace_entry.gs_tanh": mx.zeros((1,), dtype=mx.float32),
+        "pass.1.workspace_entry.gm": mx.array([0.8], dtype=mx.float32),
+        "mixer.1.norm.weight": mx.zeros((hc, d), dtype=mx.float32),
+        "mixer.1.mix_a_t": mx.ones((hc * d, 2), dtype=mx.float32) * 0.1,
+        "mixer.1.mix_b_t": mx.ones((2, hc * d), dtype=mx.float32) * 0.2,
+        "pass.1.mixer.1.one_plus_dkappa": mx.array([1.7], dtype=mx.float32),
+        "pass.1.mixer.1.gamma": mx.array([0.8], dtype=mx.float32),
+    }
+    base_meta = {
+        "num_passes": 2,
+        "core_start": 1,
+        "core_end": 2,
+        "hc_count": hc,
+        "hidden_size": d,
+        "mixer_layers": [1],
+        "mixer_source": "core_exit",
+        "s_hat_mode": "mul_ref_rms",
+        "delta_rms_match": True,
+    }
+    norm_ad = LoopAdapter(w, dict(base_meta, sushi_compat=False))
+    sushi_ad = LoopAdapter(w, dict(base_meta, sushi_compat=True))
+    assert norm_ad.signature != sushi_ad.signature
+
+    anchor = mx.ones((1, 2, hc * d), dtype=mx.bfloat16) * 0.5
+    s_prev = mx.ones((1, 2, hc * d), dtype=mx.bfloat16) * 0.3
+    ws_norm = norm_ad.workspace_entry(1, anchor, s_prev)
+    ws_sushi = sushi_ad.workspace_entry(1, anchor, s_prev)
+    mx_norm = norm_ad.mixer(1, 1, anchor, s_prev)
+    mx_sushi = sushi_ad.mixer(1, 1, anchor, s_prev)
+    mx.eval(ws_norm, ws_sushi, mx_norm, mx_sushi)
+    # 0.8 vs tanh(0.8) ~= 0.664 differ meaningfully on both ops.
+    assert float(mx.max(mx.abs(ws_sushi - ws_norm)).item()) > 0.01
+    assert float(mx.max(mx.abs(mx_sushi - mx_norm)).item()) > 0.01
+
+
+def test_looped_qwen4_exp_schedules_unrolled_ple_host_inputs(tmp_path):
+    language = _loop_language_model()
+    trunk = language.model
+    trunk._ple_layer_ids = (3,)
+    scheduled = []
+
+    class DummyEmbed:
+        def schedule_host_inputs(self, inputs, layer_cache):
+            scheduled.append(layer_cache)
+
+    class DummyPle:
+        def __init__(self):
+            self.ple_embedding = DummyEmbed()
+
+        def __call__(self, hidden_states, *args, **kwargs):
+            return mx.zeros_like(hidden_states)
+
+    trunk.layers[3]["ple"] = DummyPle()
+    _loop_sidecar(
+        tmp_path,
+        hc=4,
+        d=64,
+        core=(2, 6),
+        passes=3,
+        mixer_layers=[3, 5],
+        zero_gate=True,
+    )
+    trunk.attach_loop(tmp_path)
+    caches = language.make_cache()
+    # Core layer 3 corresponds to unrolled cache slots 3, 7, and 11 across T=3 passes.
+    expected = [caches[3], caches[7], caches[11]]
+    try:
+        trunk(mx.array([[1, 2]], dtype=mx.int32), cache=caches)
+    finally:
+        trunk.layers[3].pop("ple", None)
+        trunk._ple_layer_ids = ()
+
+    assert scheduled == expected
+
+
+def test_qwen4_batch_qsa_quantized_bypasses_batched_rows_attention(monkeypatch):
+    language = _loop_language_model(head_dim=64)
+    config = language.args
+    attn = language.model.layers[3].self_attn
+    mx.eval(attn.parameters())
+    ratio = attn.indexer.compress_ratio
+    topk = attn.indexer.block_topk
+    idx_dim = attn.indexer.head_dim
+    n = ratio * (topk + 2)
+
+    real_batched = qwen4_language.batched_rows_attention
+    kernel_calls = []
+
+    def spy_batched(*args, **kwargs):
+        kernel_calls.append(len(args))
+        return real_batched(*args, **kwargs)
+
+    monkeypatch.setattr(qwen4_language, "batched_rows_attention", spy_batched)
+
+    def _make_qsa():
+        q = qwen4_language.QSAKVCache()
+        xk = mx.random.normal((1, config.num_key_value_heads, n, config.head_dim)).astype(mx.bfloat16)
+        xv = mx.random.normal((1, config.num_key_value_heads, n, config.head_dim)).astype(mx.bfloat16)
+        q.update_and_fetch(xk, xv)
+        q.update_indexer(
+            mx.random.normal((1, n, idx_dim)).astype(mx.bfloat16),
+            mx.arange(n, dtype=mx.int32)[None],
+        )
+        return q
+
+    qa_quant = _make_qsa().to_quantized(group_size=64, bits=4)
+    qb_quant = _make_qsa().to_quantized(group_size=64, bits=4)
+    bqa = qa_quant.to_batch([0])
+    bqa.extend(qb_quant.to_batch([0]))
+
+    x = mx.random.normal((2, 1, config.hidden_size)).astype(mx.bfloat16)
+    out_q = attn(x, mask=None, cache=bqa)
+    mx.eval(out_q)
+    assert out_q.shape == (2, 1, config.hidden_size)
+    assert kernel_calls == []
+
+    qa_bf16 = _make_qsa()
+    qb_bf16 = _make_qsa()
+    bqf = qa_bf16.to_batch([0])
+    bqf.extend(qb_bf16.to_batch([0]))
+    out_f = attn(x, mask=None, cache=bqf)
+    mx.eval(out_f)
+    assert out_f.shape == (2, 1, config.hidden_size)
+    assert len(kernel_calls) == 1
+
+
