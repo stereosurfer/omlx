@@ -2338,23 +2338,42 @@ class TestRowExactVerifyGate:
             def __call__(self, inputs, **kwargs):
                 return mx.zeros((*inputs.shape, 8)), mx.zeros((*inputs.shape, 4))
 
+        def _check(batch: int, rows: int, expected_row_exact: bool) -> None:
+            calls.clear()
+            bg._call_backbone(_Model(), mx.zeros((batch, rows), dtype=mx.int32), [])
+            assert calls[0] == (True, expected_row_exact), (batch, rows, calls[0])
+
+        # Default disabled / falsy / invalid values keep row_exact=True across all M
         monkeypatch.delenv("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", raising=False)
-        calls.clear()
-        bg._call_backbone(_Model(), mx.zeros((1, 4), dtype=mx.int32), [])
-        assert calls[0] == (True, True)
+        _check(1, 4, True)
+        _check(1, 8, True)
+        _check(4, 4, False)
 
-        monkeypatch.setenv("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", "0")
-        calls.clear()
-        bg._call_backbone(_Model(), mx.zeros((1, 4), dtype=mx.int32), [])
-        assert calls[0] == (True, True)
+        for disabled in ("0", "false", "no", "off", "invalid"):
+            monkeypatch.setenv("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", disabled)
+            _check(1, 4, True)
+            _check(1, 8, True)
+            _check(4, 4, False)
 
-        monkeypatch.setenv("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", "1")
-        calls.clear()
-        bg._call_backbone(_Model(), mx.zeros((1, 4), dtype=mx.int32), [])
-        assert calls[0] == (True, False)
-        calls.clear()
-        bg._call_backbone(_Model(), mx.zeros((4, 4), dtype=mx.int32), [])
-        assert calls[0] == (True, False)
+        # Truthy flag uses default threshold verify_rows >= 6
+        for enabled in ("1", "true"):
+            monkeypatch.setenv("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", enabled)
+            _check(1, 1, True)
+            _check(1, 4, True)
+            _check(1, 5, True)
+            _check(1, 6, False)
+            _check(1, 8, False)
+            _check(4, 4, False)
+
+        # Explicit integer overrides (>= 2) for ablation experiments
+        monkeypatch.setenv("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", "8")
+        _check(1, 6, True)
+        _check(1, 8, False)
+        _check(4, 4, False)
+
+        monkeypatch.setenv("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", "4")
+        _check(1, 4, False)
+        _check(4, 4, False)
 
 
 class TestPreLoadPatchDispatch:
