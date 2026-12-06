@@ -24,6 +24,7 @@ the weights; it replaces ``quantized_matmul`` bit for bit.
 from __future__ import annotations
 
 import logging
+import os
 from functools import cache
 
 import mlx.core as mx
@@ -485,6 +486,16 @@ def _launch_geometry(
     return rows_per_group, _RPS
 
 
+def _arena_b1_vocab_tiles_enabled() -> bool:
+    """Unified M5 row_exact 6-bit lm_head verify tiles (pruned negative-M 6, 8; default ON)."""
+    return os.environ.get("OMLX_QWEN4_M5_NAX_UNIFIED", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 class _Plan:
     """Static launch parameters of one (linear, row count, dtype) shape."""
 
@@ -498,16 +509,16 @@ class _Plan:
         "padding",
     )
 
-    def __init__(self, linear: nn.QuantizedLinear, x: mx.array, rows: int):
+    def __init__(self, linear: nn.QuantizedLinear, x: mx.array, rows: int, tile=None):
         k = int(x.shape[-1])
         n = int(linear.weight.shape[0])
         bits = int(linear.bits)
         group_size = int(linear.group_size)
         fast = qmv_fast_layout(k, n, bits)
-        rows_per_group, rps = _launch_geometry(bits, fast, n, rows, k)
+        rows_per_group, rps = tile or _launch_geometry(bits, fast, n, rows, k)
         self.padding = -rows % rows_per_group
         padded_rows = rows + self.padding
-        self.kernel = _kernel(bits, group_size, fast)
+        self.kernel = _kernel(bits, group_size, fast, tile is not None)
         self.template = [
             ("T", x.dtype),
             ("K_SIZE", k),
@@ -560,6 +571,56 @@ class _Plan:
             ):
                 self.kernel = unrolled
 
+    def launch(self, linear: nn.QuantizedLinear, flat: mx.array):
+        return self.kernel(
+            inputs=[flat, linear.weight, linear.scales, linear.biases],
+            template=self.template,
+            grid=self.grid,
+            threadgroup=(32, 2, 1),
+            output_shapes=self.output_shapes,
+            output_dtypes=self.output_dtypes,
+        )
+
+
+_M5_PRO_VOCAB_SHAPE = (248320, 2048)
+_M5_PRO_VOCAB_TILES = {
+    3: (3, 4),
+    4: (2, 8),
+    5: (5, 2),
+    7: (7, 2),
+    16: (2, 8),
+}
+
+
+def _verified_vocab_plan(linear: nn.QuantizedLinear, x: mx.array, rows: int) -> _Plan | None:
+    n, k = int(linear.weight.shape[0]), int(x.shape[-1])
+    if (
+        not _arena_b1_vocab_tiles_enabled()
+        or linear.bits != 6
+        or linear.group_size != 64
+        or x.dtype != mx.bfloat16
+        or (n, k) != _M5_PRO_VOCAB_SHAPE
+        or rows not in _M5_PRO_VOCAB_TILES
+        or mx.device_info().get("device_name") not in ("Apple M5 Pro", "Apple M5 Max")
+    ):
+        return None
+    tile = _M5_PRO_VOCAB_TILES[rows]
+    plan = _Plan(linear, x, rows, tile)
+    shape = ("linear", linear.bits, linear.group_size, k, n, rows, tile, x.dtype)
+    weights = [(linear.weight, linear.scales, linear.biases)]
+    if unrolled_tile_verified(
+        shape,
+        lambda probe: plan.launch(linear, probe),
+        weights,
+        linear.bits,
+        linear.group_size,
+        rows,
+        k,
+        x.dtype,
+    ):
+        return plan
+    return None
+
 
 def _plan(linear: nn.QuantizedLinear, x: mx.array, rows: int) -> _Plan | None:
     # Plans live on the module, so they die with it; weights are read per call.
@@ -567,10 +628,15 @@ def _plan(linear: nn.QuantizedLinear, x: mx.array, rows: int) -> _Plan | None:
     if plans is None:
         plans = {}
         object.__setattr__(linear, "_omlx_row_exact_plans", plans)
-    key = (rows, x.dtype, x.shape[-1])
+    b1_on = _arena_b1_vocab_tiles_enabled()
+    key = (rows, x.dtype, x.shape[-1], b1_on)
     if key not in plans:
         supported = rows <= MAX_ROWS and _kernel_supported(linear, x)
-        plans[key] = _Plan(linear, x, rows) if supported else None
+        plans[key] = (
+            (_verified_vocab_plan(linear, x, rows) or _Plan(linear, x, rows))
+            if supported
+            else None
+        )
     return plans[key]
 
 
@@ -596,14 +662,7 @@ def quantized_linear(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
         return y.reshape(*lead, -1)
     if plan.padding:
         flat = mx.pad(flat, [(0, plan.padding), (0, 0)])
-    y = plan.kernel(
-        inputs=[flat, linear.weight, linear.scales, linear.biases],
-        template=plan.template,
-        grid=plan.grid,
-        threadgroup=(32, 2, 1),
-        output_shapes=plan.output_shapes,
-        output_dtypes=plan.output_dtypes,
-    )[0]
+    y = plan.launch(linear, flat)[0]
     if plan.padding:
         y = y[:rows]
     if plan.bias:
@@ -832,9 +891,9 @@ class RowsQmv:
     ``unrolled_tile_ok`` that this GPU computes bit-exactly (checked once per
     tile shape), else the rolled tile."""
 
-    __slots__ = ("_kernel", "_weights", "_k", "_n", "_dtype", "_geometry", "_launch", "_bits", "_group_size", "_unrolled")
+    __slots__ = ("_kernel", "_weights", "_k", "_n", "_dtype", "_geometry", "_launch", "_bits", "_group_size", "_unrolled", "_pad_rows")
 
-    def __init__(self, weight, scales, biases, bits, group_size, dtype, geometry, unrolled=False):
+    def __init__(self, weight, scales, biases, bits, group_size, dtype, geometry, unrolled=False, pad_rows=()):
         self._kernel = _kernel(bits, group_size, True, False)
         self._weights = (weight, scales, biases)
         self._k = int(scales.shape[-1]) * group_size
@@ -845,10 +904,18 @@ class RowsQmv:
         self._bits = bits
         self._group_size = group_size
         self._unrolled = unrolled
+        self._pad_rows = pad_rows
 
     def __call__(self, x: mx.array) -> mx.array:
         """``x`` is ``[..., K]`` of the planned dtype, row-contiguous."""
         rows = x.size // self._k
+        pad = rows in self._pad_rows
+        if pad:
+            output_shape = (*x.shape[:-1], self._n)
+            # Only the rowwise matvec sees the extra row. Its caller still
+            # receives exactly the original sequence length.
+            x = mx.pad(x.reshape(rows, self._k), ((0, 1), (0, 0)))
+            rows += 1
         launch = self._launch.get(rows)
         if launch is None:
             rps, per_group = self._geometry(rows)
@@ -887,7 +954,7 @@ class RowsQmv:
                     kernel = unrolled
             launch = self._launch[rows] = (kernel, template, grid)
         kernel, template, grid = launch
-        return kernel(
+        result = kernel(
             inputs=[x, *self._weights],
             template=template,
             grid=grid,
@@ -895,14 +962,15 @@ class RowsQmv:
             output_shapes=[(*x.shape[:-1], self._n)],
             output_dtypes=[self._dtype],
         )[0]
+        return result[:-1].reshape(output_shape) if pad else result
 
 
-def rows_qmv(weight, scales, biases, bits, group_size, mode, dtype, geometry, unrolled=False):
+def rows_qmv(weight, scales, biases, bits, group_size, mode, dtype, geometry, unrolled=False, pad_rows=()):
     """A ``RowsQmv`` on a ``_qmv_fast_layout`` (checked at one column per
     simdgroup; ``__call__`` checks the tile ``geometry`` picks), else None."""
     if not _qmv_fast_layout(weight, scales, biases, bits, group_size, mode, dtype, 1):
         return None
-    return RowsQmv(weight, scales, biases, bits, group_size, dtype, geometry, unrolled)
+    return RowsQmv(weight, scales, biases, bits, group_size, dtype, geometry, unrolled, pad_rows)
 
 
 __all__ = [

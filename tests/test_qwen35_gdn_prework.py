@@ -1597,6 +1597,29 @@ def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("device_name", ["Apple M5 Pro", "Apple M5 Max"])
+@pytest.mark.parametrize("rows", [7, 8, 11, 12, 13, 14, 16])
+def test_qwen4_m5_verify_tiles_match_serial(qwen4_verify, monkeypatch, device_name, rows):
+    from mlx_vlm.models.cache import ArraysCache
+
+    dtype = mx.bfloat16
+    monkeypatch.delenv("OMLX_QWEN4_M5_NAX_UNIFIED", raising=False)
+    monkeypatch.setattr(mx, "device_info", lambda: {"device_name": device_name})
+    module = _real_qwen4_decode_module(((8, 64),) * 4, 5, dtype, 2048, 32)
+    module.out_proj = _random_projection(4096, 2048, 8, 64, dtype)
+    inputs, conv, state = _verify_inputs(rows, 5, dtype, 2048, 32)
+
+    serial = ArraysCache(size=2)
+    serial[0], serial[1] = conv, state
+    expected = [module(inputs[:, i : i + 1], cache=serial) for i in range(rows)]
+    output, cache, transaction = _verify_block(module, inputs, conv, state)
+    assert qwen4_verify == [rows]
+    assert _same(output, mx.concatenate(expected, axis=1))
+    assert _same(cache[0], serial[0]) and _same(cache[1], serial[1])
+    transaction.abort()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(
     "dtype,signatures,rows",
     [
