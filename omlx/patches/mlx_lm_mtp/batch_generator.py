@@ -16,6 +16,7 @@ import contextlib
 import inspect
 import logging
 import math
+import os
 import time
 import weakref
 from collections import deque
@@ -71,6 +72,16 @@ def _row_exact_verify(model: Any, sampled_rows: int = 0, cache: Any = None) -> b
             multi_row = getattr(candidate, "_omlx_mtp_sampled_multi_row", None)
             return not (sampled_rows and multi_row and multi_row(sampled_rows, cache))
     return False
+
+
+def _single_row_nax_verify_enabled() -> bool:
+    """Opt-in switch to let single-request verify bypass row_exact and enter NAX verify kernels."""
+    return os.environ.get("OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def _exact_verify_host(model: Any) -> Optional[Any]:
@@ -2533,7 +2544,8 @@ def _call_backbone_impl(
         not exact_verify,
         row_exact=inputs.shape[0] == 1
         and inputs.shape[1] <= _context_copy.MAX_COPY + 1
-        and _row_exact_verify(model, inputs.shape[1] if sampled else 0, cache),
+        and _row_exact_verify(model, inputs.shape[1] if sampled else 0, cache)
+        and not _single_row_nax_verify_enabled(),
     )
     _set_dspark_target_verify(model, exact_verify)
     try:
