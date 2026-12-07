@@ -249,17 +249,24 @@ def test_scheduler_wires_route_bc_processors_with_vlm_mtp_support():
     sched = Scheduler.__new__(Scheduler)
     sched._model_suppress_tokens = []
     sched._xtc_special_tokens = []
+    sched._generation_config_eos = None
     tok = MagicMock()
     tok.name_or_path = "Qwen/Qwen4-35B-A3B"
     tok.think_start_id = THINK_START
     tok.think_end_id = THINK_END
     tok.eos_token_id = 2
     tok.eos_token_ids = [2]
+    tok.eot_token = None
     tok.encode = MagicMock(
         side_effect=lambda s, **kw: [10, 11, 12] if "wrap up" in s else [99]
     )
     sched.tokenizer = tok
-    sched._output_parser_factory = OutputParserFactory.for_name("qwen")
+    sched._output_parser_factory = OutputParserFactory(
+        kind="qwen",
+        create_session=MagicMock(),
+        thinking_start_text="<think>",
+        thinking_end_text="</think>",
+    )
 
     req = Request(
         request_id="r1",
