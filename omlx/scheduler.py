@@ -3470,15 +3470,12 @@ class Scheduler:
                 min_tokens=self._JUNCTION_MIN_TOKENS,
             )
             if displaced_end > 0 and displaced_end != system_end:
+                ek, ek_start, ek_ranges = self._prefix_cache_key_args(request)
                 digest = displaced_prompt_tail_digest(
                     request.prompt_token_ids[:displaced_end],
-                    extra_keys=getattr(request, "vlm_extra_keys_for_cache", None),
-                    extra_key_token_start=getattr(
-                        request, "vlm_extra_key_token_start_for_cache", None
-                    ),
-                    extra_key_ranges=getattr(
-                        request, "vlm_extra_key_ranges_for_cache", None
-                    ),
+                    extra_keys=ek,
+                    extra_key_token_start=ek_start,
+                    extra_key_ranges=ek_ranges,
                 )
                 if system_end <= 0 and self._displaced_prompt_tails.contains(digest):
                     system_end = displaced_end
@@ -6419,15 +6416,14 @@ class Scheduler:
         media requests keep no context.
         """
         drafter = _block_drafter_for(self.model)
-        if (
-            drafter is None
-            or getattr(request, "vlm_extra_keys_for_cache", None)
-            or self._request_uses_reduced_loop_passes(request)
-        ):
+        if drafter is None or getattr(request, "vlm_extra_keys_for_cache", None):
             return
         if cached > max(len(request.prompt_token_ids) - drafter.window, 0):
             drafter.prepare_request(
-                request.request_id, request.prompt_token_ids, cached
+                request.request_id,
+                request.prompt_token_ids,
+                cached,
+                loop_passes=self._dflash_loop_passes_tag(request),
             )
 
     def _dflash_seed_prefill(
@@ -11110,6 +11106,23 @@ class Scheduler:
             except Exception as e:
                 logger.debug(f"Failed to build ModelCacheConfig: {e}")
 
+        inactive_loop_range = None
+        inner = getattr(getattr(self, "model", None), "language_model", None)
+        inner = getattr(inner, "model", inner)
+        loop = getattr(inner, "loop", None) if inner is not None else None
+        if (
+            loop is not None
+            and hasattr(inner, "_resolve_loop_passes")
+            and hasattr(inner, "layers")
+        ):
+            cs, ce, T = loop.core_start, loop.core_end, loop.num_passes
+            n_core = ce - cs
+            n_coda = len(inner.layers) - ce
+            if len(raw_cache) >= cs + T * n_core + n_coda:
+                eff = inner._resolve_loop_passes(raw_cache, 1)
+                if isinstance(eff, int) and eff < T:
+                    inactive_loop_range = (cs + eff * n_core, cs + T * n_core)
+
         extracted = []
         for layer_idx, layer_cache in enumerate(raw_cache):
             # Boundary snapshots may contain None for sliceable layers
@@ -11138,6 +11151,37 @@ class Scheduler:
                         handler = CacheTypeRegistry.get_handler(cache_type)
                     except Exception:
                         pass
+
+                if (
+                    inactive_loop_range is not None
+                    and inactive_loop_range[0] <= layer_idx < inactive_loop_range[1]
+                ):
+                    if class_name in ("QSAKVCache", "QSAQuantizedKVCache"):
+                        extracted.append(
+                            {
+                                "state": (None, None, None, None),
+                                "meta_state": getattr(
+                                    layer_cache, "meta_state", ()
+                                ),
+                                "class_name": class_name,
+                                "cache_type": cache_type_name,
+                            }
+                        )
+                        continue
+                    if hasattr(layer_cache, "cache") and isinstance(
+                        layer_cache.cache, list
+                    ):
+                        extracted.append(
+                            {
+                                "state": tuple([None] * len(layer_cache.cache)),
+                                "meta_state": getattr(
+                                    layer_cache, "meta_state", ()
+                                ),
+                                "class_name": class_name,
+                                "cache_type": cache_type_name,
+                            }
+                        )
+                        continue
 
                 # CacheList: composite cache with multiple sub-caches
                 if cache_type_name == "CacheList" or class_name == "CacheList":
@@ -11470,16 +11514,16 @@ class Scheduler:
     _CACHE_FRESHNESS_WAIT_TIMEOUT_S = 4.0
     _SSD_PREFETCH_MIN_BYTES = 256 * 1024**2
 
-    @staticmethod
     def _store_extra_keys_match(
+        self,
         info: _InflightStoreInfo,
         request: Request,
     ) -> bool:
+        ek, ek_start, ek_ranges = self._prefix_cache_key_args(request)
         return (
-            info.extra_keys == request.vlm_extra_keys_for_cache
-            and info.extra_key_token_start
-            == request.vlm_extra_key_token_start_for_cache
-            and info.extra_key_ranges == request.vlm_extra_key_ranges_for_cache
+            info.extra_keys == ek
+            and info.extra_key_token_start == ek_start
+            and info.extra_key_ranges == ek_ranges
         )
 
     def _find_relevant_inflight_store(
@@ -11582,11 +11626,12 @@ class Scheduler:
         self._ssd_prefetches[rid] = None
         if self._model_has_unreconstructible_cache():
             return False
+        ek, ek_start, ek_ranges = self._prefix_cache_key_args(request)
         files = self.block_aware_cache.ssd_prefetch_candidates(
             request.prompt_token_ids,
-            extra_keys=request.vlm_extra_keys_for_cache,
-            extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-            extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+            extra_keys=ek,
+            extra_key_token_start=ek_start,
+            extra_key_ranges=ek_ranges,
         )
         n_bytes = sum(size for _path, size in files)
         if n_bytes < self._SSD_PREFETCH_MIN_BYTES:
@@ -11797,11 +11842,39 @@ class Scheduler:
         )
         if explicit is not None:
             return max(1, min(int(explicit), max_passes))
-        if not bool(getattr(request, "needs_think_prefix", False)):
-            non_think = getattr(self.config, "loop_non_thinking_passes", None)
-            if non_think is not None:
+        profile_provided = (
+            bool(getattr(sampling_params, "profile_loop_settings_provided", False))
+            if sampling_params is not None
+            else False
+        )
+        profile_nt = (
+            getattr(sampling_params, "profile_loop_non_thinking_passes", None)
+            if sampling_params is not None
+            else None
+        )
+        non_think = (
+            profile_nt
+            if profile_provided
+            else getattr(self.config, "loop_non_thinking_passes", None)
+        )
+        if non_think is not None:
+            disabled_hint = (
+                bool(getattr(sampling_params, "loop_thinking_disabled_hint", False))
+                if sampling_params is not None
+                else False
+            )
+            if disabled_hint or not bool(getattr(request, "needs_think_prefix", False)):
                 return max(1, min(int(non_think), max_passes))
-        cfg_passes = getattr(self.config, "loop_passes", None)
+        profile_default = (
+            getattr(sampling_params, "profile_loop_passes", None)
+            if sampling_params is not None
+            else None
+        )
+        cfg_passes = (
+            profile_default
+            if profile_provided
+            else getattr(self.config, "loop_passes", None)
+        )
         if cfg_passes is not None:
             return max(1, min(int(cfg_passes), max_passes))
         return max_passes
@@ -11812,6 +11885,34 @@ class Scheduler:
             return False
         eff = self._resolve_request_loop_passes(request)
         return eff is not None and eff < int(getattr(loop, "num_passes", 1))
+
+    def _dflash_loop_passes_tag(self, request: Request) -> int | None:
+        if not self._request_uses_reduced_loop_passes(request):
+            return None
+        return self._resolve_request_loop_passes(request)
+
+    def _prefix_cache_key_args(
+        self, request: Request
+    ) -> tuple[
+        tuple[Any, ...] | None,
+        int | None,
+        list[tuple[int, tuple[Any, ...]]] | None,
+    ]:
+        ek = getattr(request, "vlm_extra_keys_for_cache", None)
+        start = getattr(request, "vlm_extra_key_token_start_for_cache", None)
+        ranges = getattr(request, "vlm_extra_key_ranges_for_cache", None)
+        if not self._request_uses_reduced_loop_passes(request):
+            return ek, start, ranges
+        eff = self._resolve_request_loop_passes(request)
+        tag = (f"loop_passes:{eff}",)
+        if ranges:
+            merged_ranges = [(s, tag + tuple(k)) for s, k in ranges]
+            if merged_ranges[0][0] > 0:
+                merged_ranges.insert(0, (0, tag))
+            return None, None, merged_ranges
+        if ek is not None and start is not None and start > 0:
+            return None, None, [(0, tag), (start, tag + tuple(ek))]
+        return tag + tuple(ek or ()), None, None
 
     def _stamp_loop_cd_thinking(
         self, prompt_cache: list[Any] | None, request: Request
@@ -11826,9 +11927,22 @@ class Scheduler:
     def _stamp_loop_passes(
         self, prompt_cache: list[Any] | None, request: Request
     ) -> None:
-        if not prompt_cache or self._get_model_loop_adapter() is None:
+        loop = self._get_model_loop_adapter()
+        if loop is None:
             return
         eff = self._resolve_request_loop_passes(request)
+        max_passes = int(getattr(loop, "num_passes", 1))
+        resolved = eff if eff is not None else max_passes
+        if getattr(request, "effective_loop_passes", None) != resolved:
+            logger.debug(
+                "Request %s: stamped loop_passes=%d (model T=%d)",
+                getattr(request, "request_id", "?"),
+                resolved,
+                max_passes,
+            )
+        request.effective_loop_passes = resolved
+        if not prompt_cache:
+            return
         for cache_obj in prompt_cache:
             if cache_obj is not None and hasattr(cache_obj, "_loop_passes"):
                 cache_obj._loop_passes = eff
@@ -11841,10 +11955,7 @@ class Scheduler:
     def _prepare_prefix_cache_for_request(self, request: Request) -> None:
         if request.request_id in self._prefix_cache_prepared:
             return
-        if (
-            self._request_bypasses_prefix_cache_for_loop_cd(request)
-            or self._request_uses_reduced_loop_passes(request)
-        ):
+        if self._request_bypasses_prefix_cache_for_loop_cd(request):
             self._prefix_cache_prepared.add(request.request_id)
             return
 
@@ -11860,15 +11971,16 @@ class Scheduler:
             self.block_aware_cache is not None
             and not self._model_has_unreconstructible_cache()
         ):
+            ek, ek_start, ek_ranges = self._prefix_cache_key_args(request)
             # Use paged cache
             fetch_started = time.perf_counter()
             with self._phase_timer("prefix_cache_lookup"):
                 block_table, remaining = self.block_aware_cache.fetch_cache(
                     request.request_id,
                     request.prompt_token_ids,
-                    extra_keys=request.vlm_extra_keys_for_cache,
-                    extra_key_token_start=(request.vlm_extra_key_token_start_for_cache),
-                    extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+                    extra_keys=ek,
+                    extra_key_token_start=ek_start,
+                    extra_key_ranges=ek_ranges,
                     record_stats=False,
                 )
             fetch_ms = (time.perf_counter() - fetch_started) * 1000.0
@@ -12065,15 +12177,16 @@ class Scheduler:
         try:
             from .patches.mlx_lm_mtp import prompt_priming
 
+            ek, ek_start, ek_ranges = self._prefix_cache_key_args(request)
             prompt_priming.prepare_prefix_context(
                 self.model,
                 request_id=request.request_id,
                 prompt_tokens=request.prompt_token_ids,
                 cached_tokens=request.cached_tokens,
                 prefix_cache=self.block_aware_cache,
-                extra_keys=request.vlm_extra_keys_for_cache,
-                extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-                extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+                extra_keys=ek,
+                extra_key_token_start=ek_start,
+                extra_key_ranges=ek_ranges,
             )
         except Exception as exc:
             logger.debug(
@@ -12108,12 +12221,13 @@ class Scheduler:
         if not 0 < system_end < matched_tokens:
             return None
         self.paged_cache_manager.delete_block_table(request.request_id)
+        ek, ek_start, ek_ranges = self._prefix_cache_key_args(request)
         block_table, _ = self.block_aware_cache.fetch_cache(
             request.request_id,
             request.prompt_token_ids[:system_end],
-            extra_keys=request.vlm_extra_keys_for_cache,
-            extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-            extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+            extra_keys=ek,
+            extra_key_token_start=ek_start,
+            extra_key_ranges=ek_ranges,
             record_stats=False,
         )
         if block_table is None:
@@ -12783,6 +12897,8 @@ class Scheduler:
         """
         if self._specprefill_draft_model is None:
             return
+        if self._request_uses_reduced_loop_passes(request):
+            return
 
         specprefill_enabled = getattr(request, "_specprefill_enabled", False)
         if not specprefill_enabled:
@@ -13381,6 +13497,7 @@ class Scheduler:
         """Store a cancelled request's extracted progress off-thread."""
         request_id = request.request_id
         tokens, cache_to_store, model_cache_config, snapshots = prepared
+        ek, ek_start, ek_ranges = self._prefix_cache_key_args(request)
         gate = self._store_cache_gate
         if gate is not None:
             gate.note_submitted()
@@ -13392,9 +13509,9 @@ class Scheduler:
                 cache_to_store,
                 model_cache_config,
                 snapshots,
-                request.vlm_extra_keys_for_cache,
-                request.vlm_extra_key_token_start_for_cache,
-                request.vlm_extra_key_ranges_for_cache,
+                ek,
+                ek_start,
+                ek_ranges,
                 not self._bypass_hot_cache_under_pressure(),
             )
         except BaseException:
@@ -13404,9 +13521,9 @@ class Scheduler:
         self._inflight_store_futures[request_id] = future
         self._inflight_store_info[request_id] = _InflightStoreInfo(
             tokens=list(tokens),
-            extra_keys=request.vlm_extra_keys_for_cache,
-            extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-            extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+            extra_keys=ek,
+            extra_key_token_start=ek_start,
+            extra_key_ranges=ek_ranges,
         )
         # No batch row: the drain only waits for the store, then cleans up.
         self._pending_async_removes.append((None, request_id, future))
@@ -14251,20 +14368,15 @@ class Scheduler:
                 break
 
             # Detect open <think> prefix before prefix-cache lookup so non-thinking
-            # or reduced-depth requests bypass shared prefix-cache state.
+            # LoopCD requests bypass shared prefix-cache state.
             if _requeue_row_state(request) is None and not getattr(
                 request, "_think_prefix_checked", False
             ):
                 if self._detect_needs_think_prefix(request):
                     request.needs_think_prefix = True
                 request._think_prefix_checked = True
-                if (
-                    self._request_bypasses_prefix_cache_for_loop_cd(request)
-                    or self._request_uses_reduced_loop_passes(request)
-                ):
+                if self._request_bypasses_prefix_cache_for_loop_cd(request):
                     request.skip_cache_store = True
-            elif self._request_uses_reduced_loop_passes(request):
-                request.skip_cache_store = True
 
             # Prefix cache reconstruction must run on the per-engine stream.
             # The reconstruct chain (mx.concatenate in prefix_cache /
@@ -15192,6 +15304,7 @@ class Scheduler:
                 cached_tokens=max(
                     0, request.cached_tokens - request.prefill_resumed_tokens
                 ),
+                effective_loop_passes=getattr(request, "effective_loop_passes", None),
                 benchmark_prefill_chunks=(
                     list(getattr(request, "benchmark_prefill_chunks", []))
                     if getattr(request, "benchmark_trace", False)
@@ -15454,16 +15567,19 @@ class Scheduler:
             finished_drafter = _block_drafter_for(self.model)
             if finished_drafter is not None:
                 # The token list keeps the drafter context for prefix hits.
-                keep = (
-                    request is not None
-                    and not getattr(request, "vlm_extra_keys_for_cache", None)
-                    and not self._request_uses_reduced_loop_passes(request)
+                keep = request is not None and not getattr(
+                    request, "vlm_extra_keys_for_cache", None
                 )
                 finished_drafter.release_request(
                     request_id,
                     (
                         list(request.prompt_token_ids) + list(request.output_token_ids)
                         if keep
+                        else None
+                    ),
+                    loop_passes=(
+                        self._dflash_loop_passes_tag(request)
+                        if request is not None
                         else None
                     ),
                 )
@@ -15684,6 +15800,9 @@ class Scheduler:
                                 )
 
                             self._clear_pool_before_store()
+                            ek, ek_start, ek_ranges = self._prefix_cache_key_args(
+                                request
+                            )
                             if self._store_cache_executor is not None:
                                 # Hand host memcpy and disk write to the
                                 # background executor after the owner thread
@@ -15707,9 +15826,9 @@ class Scheduler:
                                         cache_to_store,
                                         model_cache_config,
                                         intermediate_snapshots,
-                                        request.vlm_extra_keys_for_cache,
-                                        request.vlm_extra_key_token_start_for_cache,
-                                        request.vlm_extra_key_ranges_for_cache,
+                                        ek,
+                                        ek_start,
+                                        ek_ranges,
                                         hot_cache_write_back,
                                         system_store,
                                     )
@@ -15721,13 +15840,9 @@ class Scheduler:
                                 self._inflight_store_info[request_id] = (
                                     _InflightStoreInfo(
                                         tokens=list(token_sequence_to_store),
-                                        extra_keys=request.vlm_extra_keys_for_cache,
-                                        extra_key_token_start=(
-                                            request.vlm_extra_key_token_start_for_cache
-                                        ),
-                                        extra_key_ranges=(
-                                            request.vlm_extra_key_ranges_for_cache
-                                        ),
+                                        extra_keys=ek,
+                                        extra_key_token_start=ek_start,
+                                        extra_key_ranges=ek_ranges,
                                         shared_prefix_len=(
                                             len(system_store[0]) if system_store else 0
                                         ),
@@ -15741,9 +15856,9 @@ class Scheduler:
                                     cache_to_store,
                                     model_cache_config,
                                     intermediate_snapshots,
-                                    request.vlm_extra_keys_for_cache,
-                                    request.vlm_extra_key_token_start_for_cache,
-                                    request.vlm_extra_key_ranges_for_cache,
+                                    ek,
+                                    ek_start,
+                                    ek_ranges,
                                     hot_cache_write_back,
                                     system_store,
                                 )
@@ -16519,6 +16634,8 @@ class Scheduler:
 
     def _store_for_memory_requeue(self, request: "Request") -> int:
         """Write a live request's KV to the paged SSD cache; returns tokens kept."""
+        if getattr(request, "skip_cache_store", False):
+            return 0
         request_id = request.request_id
         state = self._prefill_states.get(request_id)
         if state is not None:
@@ -16549,6 +16666,7 @@ class Scheduler:
 
         store_id = f"{request_id}#requeue{request.memory_requeues}"
         tail_terminal = getattr(snapshots, "tail_terminal_token_count", None)
+        ek, ek_start, ek_ranges = self._prefix_cache_key_args(request)
         with _mx_buffer_access_lock:
             table = self.block_aware_cache.store_cache(
                 store_id,
@@ -16556,9 +16674,9 @@ class Scheduler:
                 cache_to_store,
                 model_cache_config=model_cache_config,
                 boundary_snapshots=snapshots,
-                extra_keys=request.vlm_extra_keys_for_cache,
-                extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-                extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+                extra_keys=ek,
+                extra_key_token_start=ek_start,
+                extra_key_ranges=ek_ranges,
                 hot_cache_write_back=False,
                 _store_tail_terminal=tail_terminal == len(tokens),
             )

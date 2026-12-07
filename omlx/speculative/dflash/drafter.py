@@ -64,6 +64,7 @@ class _KeptContext:
     context: mx.array | tuple[mx.array, mx.array, mx.array]
     end: int
     dtype: mx.Dtype
+    loop_passes: int | None = None
 
 
 @dataclass
@@ -331,7 +332,12 @@ class DFlashDrafter:
             )
 
     def prepare_request(
-        self, request_id: str, prompt_tokens: Sequence[int], cached: int
+        self,
+        request_id: str,
+        prompt_tokens: Sequence[int],
+        cached: int,
+        *,
+        loop_passes: int | None = None,
     ) -> int:
         """Restore the context of a prefix-cache hit from a finished request.
 
@@ -348,6 +354,8 @@ class DFlashDrafter:
         prefix = list(prompt_tokens[:cached])
         for key in reversed(self._kept):
             kept = self._kept[key]
+            if kept.loop_passes != loop_passes:
+                continue
             ctx_len = (
                 int(kept.context[0].shape[1])
                 if isinstance(kept.context, tuple)
@@ -402,7 +410,11 @@ class DFlashDrafter:
         self._bound_pending(row)
 
     def release_request(
-        self, request_id: str, tokens: Sequence[int] | None = None
+        self,
+        request_id: str,
+        tokens: Sequence[int] | None = None,
+        *,
+        loop_passes: int | None = None,
     ) -> None:
         """Forget a request; with its ``tokens``, keep its context for hits."""
         self._request_seeds.pop(request_id, None)
@@ -445,6 +457,7 @@ class DFlashDrafter:
             context=stored,
             end=end,
             dtype=ctx_dtype,
+            loop_passes=loop_passes,
         )
         while len(self._kept) > _KEPT_REQUESTS:
             self._kept.popitem(last=False)

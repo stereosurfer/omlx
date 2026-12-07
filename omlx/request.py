@@ -148,6 +148,11 @@ class SamplingParams:
 
     # Per-request recurrent loop depth override for looped checkpoints (None = model default)
     loop_passes: Optional[int] = None
+    # Live profile defaults forwarded per request so runtime profile updates apply without reload
+    profile_loop_passes: Optional[int] = None
+    profile_loop_non_thinking_passes: Optional[int] = None
+    profile_loop_settings_provided: bool = False
+    loop_thinking_disabled_hint: Optional[bool] = None
 
     # Compiled grammar for constrained decoding (xgrammar CompiledGrammar).
     # Typed as Any to avoid a hard dependency on xgrammar at import time.
@@ -300,6 +305,9 @@ class Request:
         return [
             (start, (image_hash,)) for start, image_hash in self.vlm_cache_key_ranges
         ]
+
+    # Resolved recurrent loop passes for looped checkpoints (observability)
+    effective_loop_passes: Optional[int] = None
 
     # Metadata
     finish_reason: Optional[str] = None
@@ -457,6 +465,8 @@ class RequestOutput:
     # Structured internal error classification for API-layer mapping.
     error_code: Optional[str] = None
     error_metadata: Optional[Dict[str, Any]] = None
+    # Resolved recurrent loop passes for looped checkpoints (observability)
+    effective_loop_passes: Optional[int] = None
     # Internal benchmark instrumentation copied from the originating request.
     benchmark_prefill_chunks: List[int] = field(default_factory=list)
     benchmark_requested_steps: List[int] = field(default_factory=list)

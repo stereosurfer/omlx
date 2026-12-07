@@ -1320,6 +1320,16 @@ class BoundarySnapshotSSDStore:
                                     info[f"state_{k}_rht_dim"] = str(elem.shape[-1])
                             else:
                                 arrays[key] = elem
+                elif (
+                    str(class_name).endswith("ArraysCache")
+                    or str(cache_type).endswith("ArraysCache")
+                ):
+                    # Preserve empty-slot arity for reduced-depth inactive layers
+                    # (e.g. [None, None]) so split-GDN validation sees valid empty state.
+                    info["has_state"] = "true"
+                    info["state_count"] = str(len(state))
+                    for k in range(len(state)):
+                        info[f"missing_{k}"] = "1"
                 else:
                     info["has_state"] = "false"
             else:

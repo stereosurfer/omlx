@@ -5143,7 +5143,10 @@ class VLMBatchedEngine(BaseEngine):
                 prompt_tokens=last_output.prompt_tokens,
                 completion_tokens=last_output.completion_tokens,
                 finish_reason=last_output.finish_reason,
-                cached_tokens=0,
+                cached_tokens=last_output.cached_tokens,
+                effective_loop_passes=getattr(
+                    last_output, "effective_loop_passes", None
+                ),
             )
 
         # OCR models: add extra stop token IDs to prevent degeneration.
@@ -5175,6 +5178,16 @@ class VLMBatchedEngine(BaseEngine):
             stop_token_ids=extra_stop_ids or None,
             thinking_budget=kwargs.get("thinking_budget", None),
             loop_passes=kwargs.get("loop_passes", None),
+            profile_loop_passes=kwargs.get("profile_loop_passes", None),
+            profile_loop_non_thinking_passes=kwargs.get(
+                "profile_loop_non_thinking_passes", None
+            ),
+            profile_loop_settings_provided=bool(
+                kwargs.get("profile_loop_settings_provided", False)
+            ),
+            loop_thinking_disabled_hint=kwargs.get(
+                "loop_thinking_disabled_hint", None
+            ),
             compiled_grammar=kwargs.get("compiled_grammar", None),
             seed=kwargs.get("seed", None),
             stop_skips_reasoning=kwargs.get("stop_skips_reasoning", False),
@@ -5214,6 +5227,7 @@ class VLMBatchedEngine(BaseEngine):
             logprobs=output.logprobs,
             cached_tokens=output.cached_tokens,
             first_token_at=output.first_token_at,
+            effective_loop_passes=getattr(output, "effective_loop_passes", None),
         )
 
     async def stream_generate(
@@ -5300,6 +5314,16 @@ class VLMBatchedEngine(BaseEngine):
             stop_token_ids=extra_stop_ids or None,
             thinking_budget=kwargs.get("thinking_budget", None),
             loop_passes=kwargs.get("loop_passes", None),
+            profile_loop_passes=kwargs.get("profile_loop_passes", None),
+            profile_loop_non_thinking_passes=kwargs.get(
+                "profile_loop_non_thinking_passes", None
+            ),
+            profile_loop_settings_provided=bool(
+                kwargs.get("profile_loop_settings_provided", False)
+            ),
+            loop_thinking_disabled_hint=kwargs.get(
+                "loop_thinking_disabled_hint", None
+            ),
             compiled_grammar=kwargs.get("compiled_grammar", None),
             seed=kwargs.get("seed", None),
             stop_skips_reasoning=kwargs.get("stop_skips_reasoning", False),
@@ -5353,6 +5377,9 @@ class VLMBatchedEngine(BaseEngine):
                     generated_at=getattr(output, "generated_at", None),
                     generated_until=getattr(output, "generated_until", None),
                     first_token_at=getattr(output, "first_token_at", None),
+                    effective_loop_passes=getattr(
+                        output, "effective_loop_passes", None
+                    ),
                     benchmark_prefill_chunks=(
                         list(chunks)
                         if (chunks := getattr(output, "benchmark_prefill_chunks", []))
@@ -5418,7 +5445,10 @@ class VLMBatchedEngine(BaseEngine):
                 prompt_tokens=last_output.prompt_tokens,
                 completion_tokens=last_output.completion_tokens,
                 finish_reason=last_output.finish_reason,
-                cached_tokens=0,
+                cached_tokens=last_output.cached_tokens,
+                effective_loop_passes=getattr(
+                    last_output, "effective_loop_passes", None
+                ),
             )
 
         loop = asyncio.get_running_loop()

@@ -2131,31 +2131,48 @@ def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     return None
 
 
-def _resolve_loop_passes(
+def _loop_passes_kwargs(
     request,
     model_id: str | None,
     *,
     chat_template_kwargs: dict | None = None,
-) -> int | None:
-    """Resolve recurrent loop depth: request param > non-thinking setting > default."""
+    force_non_thinking: bool = False,
+) -> dict:
+    """Build per-request loop-depth inputs for the scheduler (Single Source of Truth).
+
+    Client overrides and live profile defaults travel separately so the
+    scheduler can resolve ``loop_non_thinking_passes`` uniformly against
+    rendered prompt tokens (and ``force_non_thinking`` hints) while picking up
+    runtime profile updates without engine reload.
+    """
+    out: dict = {}
     req_passes = getattr(request, "loop_passes", None)
     if req_passes is not None:
         if isinstance(req_passes, bool) or not isinstance(req_passes, int) or not (1 <= req_passes <= 16):
             raise ValueError("loop_passes must be an integer in [1, 16]")
-        return req_passes
+        out["loop_passes"] = req_passes
     ms = get_model_settings_for_request(model_id)
-    if ms is None:
-        return None
+    if ms is not None:
+        out["profile_loop_settings_provided"] = True
+        if getattr(ms, "loop_passes", None) is not None:
+            out["profile_loop_passes"] = int(ms.loop_passes)
+        if getattr(ms, "loop_non_thinking_passes", None) is not None:
+            out["profile_loop_non_thinking_passes"] = int(ms.loop_non_thinking_passes)
+    kwargs_dict = chat_template_kwargs or {}
+    effort = kwargs_dict.get("reasoning_effort") or getattr(request, "reasoning_effort", None)
+    if isinstance(effort, str):
+        effort = effort.strip().lower()
     thinking_type = getattr(getattr(request, "thinking", None), "type", None)
-    thinking_off = (
-        (chat_template_kwargs or {}).get("enable_thinking") is False
-        or thinking_type == "disabled"
-    )
-    if thinking_off and getattr(ms, "loop_non_thinking_passes", None) is not None:
-        return int(ms.loop_non_thinking_passes)
-    if getattr(ms, "loop_passes", None) is not None:
-        return int(ms.loop_passes)
-    return None
+    if (
+        force_non_thinking
+        or effort == "off"
+        or (
+            (kwargs_dict.get("enable_thinking") is False or thinking_type == "disabled")
+            and effort not in ("low", "medium", "high", "xhigh")
+        )
+    ):
+        out["loop_thinking_disabled_hint"] = True
+    return out
 
 
 def _resolve_gpu_power_limit(request, model_id: str | None) -> int | None:
@@ -4864,9 +4881,7 @@ async def create_completion(
             thinking_budget = _resolve_thinking_budget(request, request.model)
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
-            loop_passes = _resolve_loop_passes(request, request.model)
-            if loop_passes is not None:
-                gen_kwargs["loop_passes"] = loop_passes
+            gen_kwargs.update(_loop_passes_kwargs(request, request.model))
             # A list prompt runs one engine request per prompt, so no single id.
             if len(prompts) == 1:
                 gen_kwargs["_request_id"] = inference_request_id
@@ -5396,11 +5411,11 @@ async def create_chat_completion(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
-        loop_passes = _resolve_loop_passes(
-            request, request.model, chat_template_kwargs=merged_ct_kwargs
+        chat_kwargs.update(
+            _loop_passes_kwargs(
+                request, request.model, chat_template_kwargs=merged_ct_kwargs
+            )
         )
-        if loop_passes is not None:
-            chat_kwargs["loop_passes"] = loop_passes
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
@@ -6314,9 +6329,7 @@ async def stream_completion(
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
-    loop_passes = _resolve_loop_passes(request, request.model)
-    if loop_passes is not None:
-        gen_kwargs["loop_passes"] = loop_passes
+    gen_kwargs.update(_loop_passes_kwargs(request, request.model))
     if inference_request_id is not None:
         gen_kwargs["_request_id"] = inference_request_id
     progress_request_id = None
@@ -8300,16 +8313,20 @@ async def create_anthropic_message(
         # Add thinking budget if applicable
         if prompt.thinking_budget is not None:
             chat_kwargs["thinking_budget"] = prompt.thinking_budget
-        loop_passes = _resolve_loop_passes(
-            request, request.model, chat_template_kwargs=merged_ct_kwargs
-        )
-        if loop_passes is not None:
-            chat_kwargs["loop_passes"] = loop_passes
 
-        if is_auto_mode_classifier_request(request):
+        classifier_req = is_auto_mode_classifier_request(request)
+        if classifier_req:
             # Claude Code sends no thinking field here for non-Claude model
             # names. Bound reasoning to its deadline, but do not turn it on.
             chat_kwargs["thinking_budget"] = _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
+        chat_kwargs.update(
+            _loop_passes_kwargs(
+                request,
+                request.model,
+                chat_template_kwargs=merged_ct_kwargs,
+                force_non_thinking=classifier_req,
+            )
+        )
 
         if internal_tools:
             chat_kwargs["tools"] = internal_tools
@@ -9124,11 +9141,11 @@ async def create_response(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
-        loop_passes = _resolve_loop_passes(
-            request, request.model, chat_template_kwargs=merged_ct_kwargs
+        chat_kwargs.update(
+            _loop_passes_kwargs(
+                request, request.model, chat_template_kwargs=merged_ct_kwargs
+            )
         )
-        if loop_passes is not None:
-            chat_kwargs["loop_passes"] = loop_passes
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt

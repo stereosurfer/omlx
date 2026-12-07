@@ -3126,7 +3126,7 @@ def _loop_language_model(*, head_dim: int | None = None):
         ple_layer_ids=[],
         indexer_n_heads=2,
         indexer_kv_heads=1,
-        indexer_head_dim=16,
+        indexer_head_dim=(head_dim if head_dim is not None else 16),
         indexer_budget=16,
         indexer_compress_ratio=2,
         mtp_num_hidden_layers=0,
@@ -4353,10 +4353,25 @@ def test_looped_qwen4_exp_mixed_depth_batch_and_filter_rebound(tmp_path):
     m_st = language(next_ids, cache=mixed, capture_layer_ids=cap_ids, return_hidden=True)
     mx.eval(m_st.logits, *m_st.hidden_states)
     for i in range(3):
-        assert (
-            float(mx.max(mx.abs(m_st.logits[i : i + 1] - solo_step_logits[i])).item())
-            < 1e-3
-        )
+        err = float(mx.max(mx.abs(m_st.logits[i : i + 1] - solo_step_logits[i])).item())
+        assert err < 1e-3
+        # Relative separation guard: mixed row i must match its own depth far closer
+        # than any other depth ran on the same prompt/token.
+        c_sep = []
+        for other_d in depths:
+            if other_d == depths[i]:
+                continue
+            sc_other = language.make_cache()
+            _stamp_cache_loop_passes(sc_other, other_d)
+            mx.eval(language(prompts[i], cache=sc_other).logits)
+            st_other = language(next_ids[i : i + 1], cache=sc_other)
+            mx.eval(st_other.logits)
+            c_sep.append(
+                float(mx.max(mx.abs(st_other.logits - solo_step_logits[i])).item())
+            )
+        min_sep = min(c_sep)
+        assert min_sep > 1e-3, f"expected distinct solo depth logits, got sep={min_sep}"
+        assert err < 0.1 * min_sep
 
     m_vo = language(window, cache=mixed, capture_layer_ids=cap_ids, return_hidden=True)
     mx.eval(m_vo.logits, *m_vo.hidden_states)
@@ -4412,91 +4427,576 @@ def test_looped_qwen4_exp_scheduler_and_api_loop_passes_routing():
     orig_fn = server_mod.get_model_settings_for_request
     server_mod.get_model_settings_for_request = lambda _model_id: ms
     try:
-        # Precedence: request.loop_passes > enable_thinking=False > ms.loop_passes
+        # Server emits separate inputs (never pre-locking profile loop_passes=3 over
+        # scheduler's rendered-prompt thinking detection).
         req_exp = SimpleNamespace(loop_passes=2)
-        assert (
-            server_mod._resolve_loop_passes(
-                req_exp, "m", chat_template_kwargs={"enable_thinking": False}
-            )
-            == 2
-        )
-        req_non_think = SimpleNamespace(loop_passes=None, thinking=None)
-        assert (
-            server_mod._resolve_loop_passes(
-                req_non_think, "m", chat_template_kwargs={"enable_thinking": False}
-            )
-            == 1
-        )
+        assert server_mod._loop_passes_kwargs(
+            req_exp, "m", chat_template_kwargs={"enable_thinking": False}
+        ) == {
+            "loop_passes": 2,
+            "profile_loop_settings_provided": True,
+            "profile_loop_passes": 3,
+            "profile_loop_non_thinking_passes": 1,
+            "loop_thinking_disabled_hint": True,
+        }
+        req_nt_open = SimpleNamespace(loop_passes=None, thinking=None)
+        assert server_mod._loop_passes_kwargs(req_nt_open, "m") == {
+            "profile_loop_settings_provided": True,
+            "profile_loop_passes": 3,
+            "profile_loop_non_thinking_passes": 1,
+        }
+        # reasoning_effort overrides enable_thinking=False when set to an active effort.
+        assert server_mod._loop_passes_kwargs(
+            req_nt_open,
+            "m",
+            chat_template_kwargs={"enable_thinking": False, "reasoning_effort": "high"},
+        ) == {
+            "profile_loop_settings_provided": True,
+            "profile_loop_passes": 3,
+            "profile_loop_non_thinking_passes": 1,
+        }
+        assert server_mod._loop_passes_kwargs(
+            req_nt_open,
+            "m",
+            chat_template_kwargs={"reasoning_effort": "off"},
+        ) == {
+            "profile_loop_settings_provided": True,
+            "profile_loop_passes": 3,
+            "profile_loop_non_thinking_passes": 1,
+            "loop_thinking_disabled_hint": True,
+        }
         req_anth_off = SimpleNamespace(
             loop_passes=None, thinking=SimpleNamespace(type="disabled")
         )
-        assert server_mod._resolve_loop_passes(req_anth_off, "m") == 1
-        req_think = SimpleNamespace(loop_passes=None, thinking=None)
-        assert (
-            server_mod._resolve_loop_passes(
-                req_think, "m", chat_template_kwargs={"enable_thinking": True}
+        assert server_mod._loop_passes_kwargs(req_anth_off, "m") == {
+            "profile_loop_settings_provided": True,
+            "profile_loop_passes": 3,
+            "profile_loop_non_thinking_passes": 1,
+            "loop_thinking_disabled_hint": True,
+        }
+        req_cls = SimpleNamespace(loop_passes=None, thinking=None)
+        assert server_mod._loop_passes_kwargs(
+            req_cls, "m", force_non_thinking=True
+        ) == {
+            "profile_loop_settings_provided": True,
+            "profile_loop_passes": 3,
+            "profile_loop_non_thinking_passes": 1,
+            "loop_thinking_disabled_hint": True,
+        }
+
+        sched = Scheduler.__new__(Scheduler)
+        sched.config = SchedulerConfig(loop_passes=3, loop_non_thinking_passes=1)
+        sched.model = SimpleNamespace(
+            language_model=SimpleNamespace(
+                model=SimpleNamespace(loop=SimpleNamespace(loop_cd_omega=0.0, num_passes=3))
             )
-            == 3
         )
+        sched._prefix_cache_prepared = set()
+        sched.block_aware_cache = None
+
+        kw_open = server_mod._loop_passes_kwargs(req_nt_open, "m")
+        req_non_think_rendered = SimpleNamespace(
+            request_id="r_nt_rendered",
+            sampling_params=SimpleNamespace(loop_passes=None, **kw_open),
+            needs_think_prefix=False,  # e.g. reasoning_effort="off" rendered <think></think>
+            vlm_extra_keys_for_cache=None,
+        )
+        req_think_rendered = SimpleNamespace(
+            request_id="r_t_rendered",
+            sampling_params=SimpleNamespace(loop_passes=None, **kw_open),
+            needs_think_prefix=True,
+            vlm_extra_keys_for_cache=None,
+        )
+        req_cls_rendered = SimpleNamespace(
+            request_id="r_cls",
+            sampling_params=SimpleNamespace(
+                loop_passes=None,
+                **server_mod._loop_passes_kwargs(req_cls, "m", force_non_thinking=True),
+            ),
+            needs_think_prefix=True,
+            vlm_extra_keys_for_cache=None,
+        )
+        req_explicit = SimpleNamespace(
+            request_id="r_exp",
+            sampling_params=SimpleNamespace(**server_mod._loop_passes_kwargs(req_exp, "m")),
+            needs_think_prefix=True,
+            vlm_extra_keys_for_cache=None,
+        )
+        assert sched._resolve_request_loop_passes(req_non_think_rendered) == 1
+        assert sched._resolve_request_loop_passes(req_think_rendered) == 3
+        assert sched._resolve_request_loop_passes(req_cls_rendered) == 1
+        assert sched._resolve_request_loop_passes(req_explicit) == 2
+
+        # Hot profile change (including clearing loop_non_thinking_passes back to None)
+        # takes effect immediately even while Scheduler.config retains stale startup values.
+        ms = ModelSettings(loop_passes=2, loop_non_thinking_passes=None)
+        kw_hot = server_mod._loop_passes_kwargs(req_nt_open, "m")
+        assert kw_hot == {
+            "profile_loop_settings_provided": True,
+            "profile_loop_passes": 2,
+        }
+        req_hot = SimpleNamespace(
+            request_id="r_hot",
+            sampling_params=SimpleNamespace(loop_passes=None, **kw_hot),
+            needs_think_prefix=False,
+            vlm_extra_keys_for_cache=None,
+        )
+        assert sched._resolve_request_loop_passes(req_hot) == 2
+
+        c_qsa = qwen4_language.QSAKVCache()
+        sched._stamp_loop_passes([c_qsa], req_non_think_rendered)
+        assert c_qsa._loop_passes == 1
+        assert req_non_think_rendered.effective_loop_passes == 1
+        sched._stamp_loop_passes([c_qsa], req_think_rendered)
+        assert c_qsa._loop_passes == 3
+        assert req_think_rendered.effective_loop_passes == 3
+
+        # Requeue defense-in-depth skips store when skip_cache_store=True.
+        req_skip = SimpleNamespace(request_id="r_skip", skip_cache_store=True)
+        assert sched._store_for_memory_requeue(req_skip) == 0
     finally:
         server_mod.get_model_settings_for_request = orig_fn
 
-    sched = Scheduler.__new__(Scheduler)
-    sched.config = SchedulerConfig(loop_passes=3, loop_non_thinking_passes=1)
-    sched.model = SimpleNamespace(
-        language_model=SimpleNamespace(
-            model=SimpleNamespace(loop=SimpleNamespace(loop_cd_omega=0.0, num_passes=3))
+
+def test_looped_qwen4_exp_inactive_slot_reset_and_post_filter_ragged_rollback(
+    tmp_path,
+):
+    from omlx.patches.mlx_lm_mtp.fused_batch import _ragged_trim_rows
+
+    language = _loop_language_model(head_dim=64)
+    _attach_test_loop(language, tmp_path, omega=0.15)
+    cap_ids = [3, 5, 7]
+
+    p_t1 = mx.array([[1, 2, 3, 4, 5, 6]])
+    p_t3 = mx.array([[2, 3, 4, 5]])
+
+    c1 = language.make_cache()
+    _stamp_cache_loop_passes(c1, 1)
+    mx.eval(language(p_t1, cache=c1).logits)
+
+    c3 = language.make_cache()
+    _stamp_cache_loop_passes(c3, 3)
+    mx.eval(language(p_t3, cache=c3).logits)
+
+    batch = _merge_singleton_caches([c1, c3])
+    # Mixed batch step populates core_caches[1..2] (indices 6..13).
+    step_mix = language(mx.array([[7], [8]]), cache=batch)
+    mx.eval(step_mix.logits)
+    assert batch[10].cache[0] is not None  # pass 2 ArraysCache slot populated
+    assert batch[13].kv_cache.keys is not None  # pass 2 BatchQSAKVCache slot populated
+
+    # Drop T=3 row; only T=1 survives.
+    for c in batch:
+        c.filter([0])
+    assert language.model._resolve_loop_passes(batch, 1) == 1
+
+    # First T=1 step after filter must reset core_caches[1..2] in-place and take fast path.
+    step_solo = language(mx.array([[9]]), cache=batch)
+    mx.eval(step_solo.logits)
+    for slot in batch[6:14]:
+        if isinstance(slot, qwen4_language.BatchQSAKVCache):
+            assert slot.kv_cache.keys is None
+            assert slot.index_keys is None
+            assert slot._pooled_bank is None
+            assert slot._qsa_tail is None
+        elif hasattr(slot, "cache"):
+            assert all(x is None for x in slot.cache)
+
+    # Compare continued T=1 decode against standalone T=1 baseline across 25 ragged
+    # speculative verify + partial rollback cycles hitting full `batch`.
+    solo_c1 = language.make_cache()
+    _stamp_cache_loop_passes(solo_c1, 1)
+    mx.eval(language(p_t1, cache=solo_c1).logits)
+    mx.eval(language(mx.array([[7]]), cache=solo_c1).logits)
+    mx.eval(language(mx.array([[9]]), cache=solo_c1).logits)
+
+    language._omlx_drafter = SimpleNamespace(target_layer_ids=cap_ids, scope_uids=None)
+    try:
+        for rnd in range(25):
+            tok = 20 + rnd
+            window = mx.array([[tok, tok + 1, tok + 2, tok + 3]])
+            vo = language(window, cache=batch, capture_layer_ids=cap_ids, return_hidden=True)
+            mx.eval(vo.logits)
+            # Simulate fused_batch full-list ragged trim + scoped speculative rollback.
+            accepted = rnd % 3
+            with _ragged_trim_rows(batch, [accepted], 3):
+                language.rollback_speculative_cache(
+                    batch, vo.gdn_states, accepted=[accepted], block_size=4
+                )
+            # Replay matching verify + rollback cycle on solo baseline.
+            so = language(
+                window, cache=solo_c1, capture_layer_ids=cap_ids, return_hidden=True
+            )
+            mx.eval(so.logits)
+            language.rollback_speculative_cache(
+                solo_c1, so.gdn_states, accepted=accepted, block_size=4
+            )
+    finally:
+        language._omlx_drafter = None
+
+    for slot in batch[6:14]:
+        if isinstance(slot, qwen4_language.BatchQSAKVCache):
+            assert int(slot.kv_cache.left_padding[0].item()) <= int(slot.kv_cache._idx)
+            assert slot.kv_cache.keys is None
+
+    # Extend a fresh T=3 row into the post-rollback T=1 batch and verify parity for both rows.
+    fresh_t3 = language.make_cache()
+    _stamp_cache_loop_passes(fresh_t3, 3)
+    mx.eval(language(p_t3, cache=fresh_t3).logits)
+
+    b_fresh3 = _merge_singleton_caches([fresh_t3])
+    for cb, c3_row in zip(batch, b_fresh3):
+        cb.extend(c3_row)
+
+    out_rejoined = language(mx.array([[99], [100]]), cache=batch)
+    mx.eval(out_rejoined.logits)
+
+    out_solo1 = language(mx.array([[99]]), cache=solo_c1)
+    solo_fresh3 = language.make_cache()
+    _stamp_cache_loop_passes(solo_fresh3, 3)
+    mx.eval(language(p_t3, cache=solo_fresh3).logits)
+    out_solo3 = language(mx.array([[100]]), cache=solo_fresh3)
+    mx.eval(out_solo1.logits, out_solo3.logits)
+
+    assert float(mx.max(mx.abs(out_rejoined.logits[:1] - out_solo1.logits)).item()) < 1e-3
+    assert float(mx.max(mx.abs(out_rejoined.logits[1:2] - out_solo3.logits)).item()) < 1e-3
+
+
+def test_looped_qwen4_exp_affine4_mixed_depth_extend_and_merge(tmp_path):
+    language = _loop_language_model(head_dim=64)
+    _attach_test_loop(language, tmp_path, omega=0.15)
+    cap_ids = [3, 5, 7]
+    prompts = [
+        mx.array([[1, 2, 3, 4]]),
+        mx.array([[2, 3, 4, 5, 6]]),
+        mx.array([[3, 4, 5]]),
+    ]
+    depths = [1, 2, 3]
+
+    prefilled = []
+    for p, d in zip(prompts, depths):
+        c = _quantize_non_last_qsa(language.make_cache(), bits=4)
+        _stamp_cache_loop_passes(c, d)
+        mx.eval(language(p, cache=c).logits)
+        prefilled.append(c)
+
+    def _batched_uniform_q4_logits(prompt_list, depth, step_val=42):
+        rows = []
+        for p in prompt_list:
+            c = _quantize_non_last_qsa(language.make_cache(), bits=4)
+            _stamp_cache_loop_passes(c, depth)
+            mx.eval(language(p, cache=c).logits)
+            rows.append(c)
+        b = _merge_singleton_caches(rows)
+        toks = mx.array([[step_val]] * len(prompt_list))
+        out = language(toks, cache=b)
+        mx.eval(out.logits)
+        return out.logits
+
+    u2_1 = _batched_uniform_q4_logits([prompts[0], prompts[2]], 1)
+    u2_3 = _batched_uniform_q4_logits([prompts[0], prompts[2]], 3)
+    u3 = {
+        d: _batched_uniform_q4_logits(prompts, d)
+        for d in depths
+    }
+
+    # 1. [3 warm].extend([1 empty]) and [1 empty].extend([3 warm])
+    b_3_then_1 = _merge_singleton_caches([prefilled[2]])
+    for cb, ce in zip(b_3_then_1, _merge_singleton_caches([prefilled[0]])):
+        cb.extend(ce)
+    assert isinstance(b_3_then_1[7], qwen4_language.BatchQSAQuantizedKVCache)
+    assert b_3_then_1[7]._loop_passes == [3, 1]
+
+    fresh1 = _quantize_non_last_qsa(language.make_cache(), bits=4)
+    _stamp_cache_loop_passes(fresh1, 1)
+    mx.eval(language(prompts[0], cache=fresh1).logits)
+    fresh3 = _quantize_non_last_qsa(language.make_cache(), bits=4)
+    _stamp_cache_loop_passes(fresh3, 3)
+    mx.eval(language(prompts[2], cache=fresh3).logits)
+    b_1_then_3 = _merge_singleton_caches([fresh1])
+    for cb, ce in zip(b_1_then_3, _merge_singleton_caches([fresh3])):
+        cb.extend(ce)
+    assert b_1_then_3[7]._loop_passes == [1, 3]
+    out_13 = language(mx.array([[42], [42]]), cache=b_1_then_3)
+    mx.eval(out_13.logits)
+    # Row 0 (T=1) uses prelude + pass 0 with identical left_padding=[0,1] -> exact parity.
+    assert float(mx.max(mx.abs(out_13.logits[:1] - u2_1[:1])).item()) < 1e-3
+    # Row 1 (T=3) has left_padding=[3,0] on core[1..2] (vs [0,1] in uniform [3,3]);
+    # differing zero-pad inside affine-4 quant group bounds logit delta tightly.
+    assert float(mx.max(mx.abs(out_13.logits[1:2] - u2_3[1:2])).item()) < 5e-2
+
+    # 1b. Equal-length [4, 4] avoids differing left_padding -> strict < 1e-4 parity.
+    eq_p = [mx.array([[1, 2, 3, 4]]), mx.array([[3, 4, 5, 6]])]
+    eq1 = _quantize_non_last_qsa(language.make_cache(), bits=4)
+    _stamp_cache_loop_passes(eq1, 1)
+    mx.eval(language(eq_p[0], cache=eq1).logits)
+    eq3 = _quantize_non_last_qsa(language.make_cache(), bits=4)
+    _stamp_cache_loop_passes(eq3, 3)
+    mx.eval(language(eq_p[1], cache=eq3).logits)
+    b_eq_13 = _merge_singleton_caches([eq1])
+    for cb, ce in zip(b_eq_13, _merge_singleton_caches([eq3])):
+        cb.extend(ce)
+    out_eq_13 = language(mx.array([[42], [42]]), cache=b_eq_13)
+    u2_eq_1 = _batched_uniform_q4_logits(eq_p, 1)
+    u2_eq_3 = _batched_uniform_q4_logits(eq_p, 3)
+    mx.eval(out_eq_13.logits)
+    assert float(mx.max(mx.abs(out_eq_13.logits[:1] - u2_eq_1[:1])).item()) < 1e-4
+    assert float(mx.max(mx.abs(out_eq_13.logits[1:2] - u2_eq_3[1:2])).item()) < 1e-4
+
+    # 2. merge([1, 2, 3]) + filter + extract
+    mixed = _merge_singleton_caches(prefilled)
+    step = language(mx.array([[42], [42], [42]]), cache=mixed)
+    mx.eval(step.logits)
+    for i, d in enumerate(depths):
+        assert float(mx.max(mx.abs(step.logits[i : i + 1] - u3[d][i : i + 1])).item()) < 5e-2
+
+    for c in mixed:
+        c.filter([0, 2])
+    assert mixed[7]._loop_passes == [1, 3]
+    row0 = [c.extract(0) for c in mixed]
+    assert isinstance(row0[7], qwen4_language.QSAQuantizedKVCache)
+    assert row0[7]._loop_passes == 1
+    assert row0[7].empty() is True
+
+
+def test_looped_qwen4_exp_surgical_arrays_cache_empty_ops():
+    from mlx_vlm.models.cache import ArraysCache as StockVlmArraysCache
+
+    # Non-empty extract preserves stock behavior and returns expected rows.
+    ac_full = StockVlmArraysCache(2)
+    ac_full[0] = mx.arange(6).reshape(2, 3)
+    ac_full[1] = mx.arange(8).reshape(2, 4)
+    ext_full = ac_full.extract(1)
+    assert int(ext_full[0].shape[0]) == 1 and int(ext_full[1][0, 0].item()) == 4
+
+    # Empty-slot extract/extend does not crash and tracks batch_size via left_padding.
+    ac_empty = StockVlmArraysCache(2)
+    ext_empty = ac_empty.extract(0)
+    assert ext_empty.cache == [None, None]
+    ac_other = StockVlmArraysCache(2)
+    ac_empty.extend(ac_other)
+    assert ac_empty.batch_size == 2
+    assert ac_empty.left_padding is not None
+
+
+@pytest.mark.parametrize("split_gdn", [False, True])
+def test_looped_qwen4_exp_depth_namespaced_prefix_cache_and_dflash(tmp_path, split_gdn):
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+    from omlx.cache.paged_cache import PagedCacheManager
+    from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+    from omlx.models.vlm import VLMModelAdapter
+    from omlx.scheduler import Scheduler, SchedulerConfig, _BoundarySnapshotProvider
+    from omlx.speculative.dflash.drafter import _KeptContext, DFlashDrafter
+
+    language = _loop_language_model(head_dim=64)
+    _attach_test_loop(language, tmp_path, omega=0.0)
+    layer_types = [type(c).__name__ for c in language.make_cache()]
+
+    ssd_dir = tmp_path / ("ssd_split" if split_gdn else "ssd_flat")
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=64, model_name="qwen4-loop-optb", initial_blocks=32
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=ssd_dir,
+        max_size_bytes=64 * 1024 * 1024,
+        hot_cache_max_bytes=16 * 1024 * 1024,
+        expected_model_name="qwen4-loop-optb",
+        expected_num_layers=len(layer_types),
+        expected_block_size=4,
+        expected_layer_cache_types=layer_types,
+        gdn_ssd_split_enabled=split_gdn,
+    )
+    snap_store = None
+    try:
+        prefix_cache = BlockAwarePrefixCache(
+            model=language,
+            paged_cache_manager=paged,
+            paged_ssd_cache_manager=ssd,
+            gdn_ssd_split_enabled=split_gdn,
         )
-    )
-    sched._prefix_cache_prepared = set()
-    sched.block_aware_cache = None
 
-    req_t1 = SimpleNamespace(
-        request_id="r1",
-        sampling_params=SimpleNamespace(loop_passes=1),
-        needs_think_prefix=True,
-        vlm_extra_keys_for_cache=None,
-    )
-    req_nt = SimpleNamespace(
-        request_id="r2",
-        sampling_params=SimpleNamespace(loop_passes=None),
-        needs_think_prefix=False,
-        vlm_extra_keys_for_cache=None,
-    )
-    req_t3 = SimpleNamespace(
-        request_id="r3",
-        sampling_params=SimpleNamespace(loop_passes=None),
-        needs_think_prefix=True,
-        vlm_extra_keys_for_cache=None,
-    )
-    assert sched._resolve_request_loop_passes(req_t1) == 1
-    assert sched._resolve_request_loop_passes(req_nt) == 1
-    assert sched._resolve_request_loop_passes(req_t3) == 3
-    assert sched._request_uses_reduced_loop_passes(req_t1) is True
-    assert sched._request_uses_reduced_loop_passes(req_nt) is True
-    assert sched._request_uses_reduced_loop_passes(req_t3) is False
+        sched = Scheduler.__new__(Scheduler)
+        sched.config = SchedulerConfig(
+            loop_passes=3, loop_non_thinking_passes=1, paged_cache_block_size=4
+        )
+        sched.model = SimpleNamespace(
+            language_model=language,
+            make_cache=language.make_cache,
+            restore_cache=lambda caches: VLMModelAdapter.restore_cache(
+                SimpleNamespace(make_cache=language.make_cache), caches
+            ),
+        )
+        sched._prefix_cache_prepared = set()
+        sched._inflight_store_futures = {}
+        sched._inflight_store_info = {}
+        sched._boundary_cache_snapshots = {}
+        sched._ssd_prefetches = {}
+        sched.paged_cache_manager = paged
+        sched.paged_ssd_cache_manager = ssd
+        sched.block_aware_cache = prefix_cache
+        sched._gdn_split_active = lambda: split_gdn
+        sched._detect_boundary_snapshot_need = lambda: True
 
-    c_qsa = qwen4_language.QSAKVCache()
-    sched._stamp_loop_passes([c_qsa], req_t1)
-    assert c_qsa._loop_passes == 1
-    sched._stamp_loop_passes([c_qsa], req_t3)
-    assert c_qsa._loop_passes == 3
+        tokens = [1, 2, 3, 4, 5, 6, 7, 8]
+        # Prefill 8 tokens on T=1 (leaves core[1..2] completely empty).
+        c_t1 = language.make_cache()
+        _stamp_cache_loop_passes(c_t1, 1)
+        mx.eval(language(mx.array([tokens]), cache=c_t1).logits)
 
-    # Reduced-depth requests bypass prefix-cache lookup.
-    sched._prepare_prefix_cache_for_request(req_t1)
-    assert "r1" in sched._prefix_cache_prepared
+        extracted_t1, mcc_t1 = sched._extract_cache_states(c_t1)
+        snap_store = BoundarySnapshotSSDStore(ssd_dir)
+        if split_gdn:
+            prefix_cache.set_gdn_checkpoint_loader(
+                snap_store.load_file,
+                dequantization_counter=lambda: snap_store.gdn_state_dequantizations,
+            )
+        # Capture boundary snapshots at block 4 and 8 cleanly.
+        c4 = language.make_cache()
+        _stamp_cache_loop_passes(c4, 1)
+        mx.eval(language(mx.array([tokens[:4]]), cache=c4).logits)
+        assert snap_store.save("req_t1", 4, c4, sched._extract_cache_states)
+        assert snap_store.save("req_t1", 8, c_t1, sched._extract_cache_states)
+        import time as _t
+        deadline = _t.monotonic() + 5.0
+        while snap_store.pending_bytes > 0 and _t.monotonic() < deadline:
+            _t.sleep(0.01)
+        provider_t1 = _BoundarySnapshotProvider(
+            store=snap_store,
+            request_id="req_t1",
+            valid_tcs=[4],
+            in_memory_snapshots={},
+            paged_ssd_manager=ssd,
+        )
 
-    # Reduced-depth requests bypass DFlash2 cross-request context reuse.
-    prep_calls = []
-    sched.model._omlx_drafter = SimpleNamespace(
-        window=8, prepare_request=lambda *a: prep_calls.append(a)
-    )
-    req_t1.prompt_token_ids = list(range(20))
-    req_t3.prompt_token_ids = list(range(20))
-    sched._dflash_prepare_request(req_t1, 16)
-    assert prep_calls == []
-    sched._dflash_prepare_request(req_t3, 16)
-    assert len(prep_calls) == 1
+        req_t1 = SimpleNamespace(
+            request_id="req_t1",
+            sampling_params=SimpleNamespace(loop_passes=1),
+            needs_think_prefix=True,
+            prompt_token_ids=list(tokens),
+            vlm_extra_keys_for_cache=None,
+            vlm_extra_key_token_start_for_cache=None,
+            vlm_extra_key_ranges_for_cache=None,
+        )
+        req_t3 = SimpleNamespace(
+            request_id="req_t3",
+            sampling_params=SimpleNamespace(loop_passes=3),
+            needs_think_prefix=True,
+            prompt_token_ids=list(tokens),
+            vlm_extra_keys_for_cache=None,
+            vlm_extra_key_token_start_for_cache=None,
+            vlm_extra_key_ranges_for_cache=None,
+        )
+
+        # VLM key isolation: root block 0 still carries loop_passes tag.
+        req_vlm = SimpleNamespace(
+            request_id="req_vlm",
+            sampling_params=SimpleNamespace(loop_passes=1),
+            needs_think_prefix=True,
+            vlm_extra_keys_for_cache=("img_hash",),
+            vlm_extra_key_token_start_for_cache=32,
+            vlm_extra_key_ranges_for_cache=None,
+        )
+        _, _, vlm_ranges = sched._prefix_cache_key_args(req_vlm)
+        assert vlm_ranges == [(0, ("loop_passes:1",)), (32, ("loop_passes:1", "img_hash"))]
+
+        ek1, start1, ranges1 = sched._prefix_cache_key_args(req_t1)
+        stored_tbl = prefix_cache.store_cache(
+            "req_t1",
+            tokens,
+            extracted_t1,
+            model_cache_config=mcc_t1,
+            boundary_snapshots=provider_t1,
+            extra_keys=ek1,
+            extra_key_token_start=start1,
+            extra_key_ranges=ranges1,
+        )
+        assert stored_tbl is not None and stored_tbl.num_tokens == 8
+        assert ssd.wait_for_pending_writes(10.0)
+
+        # T=3 MUST MISS on T=1's stored blocks.
+        ek3, start3, ranges3 = sched._prefix_cache_key_args(req_t3)
+        miss_tbl, _ = prefix_cache.fetch_cache(
+            "req_t3",
+            tokens,
+            extra_keys=ek3,
+            extra_key_token_start=start3,
+            extra_key_ranges=ranges3,
+            record_stats=False,
+        )
+        assert miss_tbl is None or miss_tbl.num_tokens == 0
+
+        # T=1 Turn 2 MUST HIT (evict hot cache first so disk reload is also exercised!).
+        ssd.clear_hot_cache()
+        hit_tbl, _ = prefix_cache.fetch_cache(
+            "req_t1_b",
+            tokens + [9],
+            extra_keys=ek1,
+            extra_key_token_start=start1,
+            extra_key_ranges=ranges1,
+            record_stats=False,
+        )
+        assert hit_tbl is not None and hit_tbl.num_tokens == 8
+        reconstructed = prefix_cache.reconstruct_cache(hit_tbl, promote_to_hot_cache=True)
+        assert reconstructed is not None and len(reconstructed) == len(layer_types)
+        reconstructed = sched.model.restore_cache(reconstructed)
+
+        req_t1_b = SimpleNamespace(
+            request_id="req_t1_b",
+            sampling_params=SimpleNamespace(loop_passes=1),
+            needs_think_prefix=True,
+        )
+        sched._stamp_loop_passes(reconstructed, req_t1_b)
+
+        # Verify restored T=1 cache reproduces uncached T=1 logits bit-for-bit on continuation.
+        out_restored = language(mx.array([[9]]), cache=reconstructed)
+        c_uncached = language.make_cache()
+        _stamp_cache_loop_passes(c_uncached, 1)
+        mx.eval(language(mx.array([tokens]), cache=c_uncached).logits)
+        out_uncached = language(mx.array([[9]]), cache=c_uncached)
+        mx.eval(out_restored.logits, out_uncached.logits)
+        assert float(mx.max(mx.abs(out_restored.logits - out_uncached.logits)).item()) < 1e-5
+
+        # Also verify restored T=1 cache merges cleanly with a fresh T=3 cache (no type/None errors).
+        c_t3_fresh = language.make_cache()
+        _stamp_cache_loop_passes(c_t3_fresh, 3)
+        mx.eval(language(mx.array([[10, 11, 12]]), cache=c_t3_fresh).logits)
+        merged = _merge_singleton_caches([reconstructed, c_t3_fresh])
+        out_merged = language(mx.array([[13], [14]]), cache=merged)
+        mx.eval(out_merged.logits)
+        assert out_merged.logits.shape == (2, 1, language.args.vocab_size)
+        # Extracting T=1 row after mixed batch must sanitize inactive passes 2..3
+        # so neither QSAKVCache nor ArraysCache leaks dummy tokens into prefix cache.
+        row0_after_mix = [c.extract(0) for c in merged]
+        for idx in range(6, 14):
+            if hasattr(row0_after_mix[idx], "kv_cache") or isinstance(
+                row0_after_mix[idx], qwen4_language.QSAKVCache
+            ):
+                assert row0_after_mix[idx].empty() is True
+        ext_mix, _ = sched._extract_cache_states(row0_after_mix)
+        assert all(all(x is None for x in ext_mix[idx]["state"]) for idx in range(6, 14))
+    finally:
+        if snap_store is not None:
+            snap_store.shutdown()
+        ssd.close()
+
+    # DFlash2 kept context isolation by loop_passes.
+    from collections import OrderedDict
+    drafter = DFlashDrafter.__new__(DFlashDrafter)
+    drafter._window_size = 9
+    drafter._request_starts = {}
+    drafter._request_restored = {}
+    drafter._kept = OrderedDict({
+        "req_t1_old": _KeptContext(
+            tokens=list(range(12)),
+            context=mx.ones((1, 8, 4), dtype=mx.bfloat16),
+            end=12,
+            dtype=mx.bfloat16,
+            loop_passes=1,
+        )
+    })
+    assert drafter.prepare_request("req_t3_new", list(range(12)), 8, loop_passes=None) == 0
+    assert drafter.prepare_request("req_t1_new", list(range(12)), 8, loop_passes=1) == 4
 
 
 

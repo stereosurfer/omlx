@@ -473,7 +473,7 @@ class BlockAwarePrefixCache(CacheManager):
             expected_arity = self._arrays_state_arities.get(layer_idx)
             if expected_arity is not None and len(state) != expected_arity:
                 return None
-            if len(state) == 2:
+            if len(state) == 2 and state[0] is not None and state[1] is not None:
                 cache_data = (state[0], state[1])
             else:
                 cache_data = ("__nstate__", type_name, list(state))
@@ -2648,6 +2648,11 @@ class BlockAwarePrefixCache(CacheManager):
                     axis_info = handler.get_state_axis_info()
                     if len(state) != 2 or len(axis_info) != 2:
                         seq_len = handler.get_state_seq_len_from_tuple(tuple(state))
+                        if seq_len == 0 and all(elem is None for elem in state):
+                            block_slices.append(
+                                ("__nstate__", cache_type_name, [None] * len(state))
+                            )
+                            continue
                         actual_end = min(end_idx, seq_len)
                         if seq_len <= 0 or start_idx >= actual_end:
                             continue
@@ -3036,7 +3041,9 @@ class BlockAwarePrefixCache(CacheManager):
                         # Any arity but the legacy (conv, ssm) pair rides the
                         # N-tuple marker, including LFM2's lone conv state.
                         arity = len(state) if isinstance(state, (list, tuple)) else 0
-                        if arity not in (0, 2):
+                        if arity not in (0, 2) or (
+                            arity == 2 and (state[0] is None or state[1] is None)
+                        ):
                             cloned = [
                                 (
                                     self._clone_tensor(elem)
@@ -4807,6 +4814,29 @@ class BlockAwarePrefixCache(CacheManager):
                         logger.error(
                             f"Layer {layer_idx}: failed to reconstruct {marker_class}"
                         )
+                        return None
+                    reconstructed_caches.append(cache)
+                    continue
+
+                if (
+                    not handler.supports_block_slicing
+                    and cache_type_name in ("ArraysCache", "SizedArraysCache")
+                    and isinstance(last_block_layer_data, (list, tuple))
+                    and last_block_layer_data
+                    and all(elem is None for elem in last_block_layer_data)
+                ):
+                    meta_state = (
+                        last_block_meta_states[layer_idx]
+                        if last_block_meta_states
+                        and layer_idx < len(last_block_meta_states)
+                        else None
+                    )
+                    cache = handler.reconstruct_cache(
+                        {"states": list(last_block_layer_data)},
+                        meta_state,
+                        token_count=valid_token_count,
+                    )
+                    if cache is None:
                         return None
                     reconstructed_caches.append(cache)
                     continue

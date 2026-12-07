@@ -730,6 +730,7 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         cache = QSAQuantizedKVCache(group_size=group_size, bits=bits)
         cache._loop_cd_thinking = self._loop_cd_thinking
         cache._loop_passes = self._loop_passes
+        cache._loop_pass_index = getattr(self, "_loop_pass_index", None)
         if self.keys is None and self.index_keys is None:
             return cache
         base = super().to_quantized(group_size=group_size, bits=bits)
@@ -1297,7 +1298,10 @@ class BatchQSAKVCache:
             self._loop_cd_thinking = [flags[row] for row in kept]
         passes = getattr(self, "_loop_passes", None)
         if passes is not None:
-            self._loop_passes = [passes[row] for row in kept]
+            if isinstance(passes, list):
+                self._loop_passes = [passes[row] for row in kept]
+            else:
+                self._loop_passes = [passes] * len(kept)
         if self.index_keys is None:
             return
         keys, positions = self.index_keys, self.index_position_ids
@@ -1432,11 +1436,22 @@ class BatchQSAKVCache:
         self_passes = getattr(self, "_loop_passes", None)
         other_passes = getattr(other, "_loop_passes", None)
         if self_passes is not None or other_passes is not None:
-            self._loop_passes = (
-                list(self_passes) if self_passes is not None else [None] * self_bs
-            ) + (
-                list(other_passes) if other_passes is not None else [None] * other_bs
+            self_list = (
+                list(self_passes)
+                if isinstance(self_passes, (list, tuple))
+                else [self_passes] * self_bs
             )
+            other_list = (
+                list(other_passes)
+                if isinstance(other_passes, (list, tuple))
+                else [other_passes] * other_bs
+            )
+            self._loop_passes = self_list + other_list
+        if (
+            getattr(self, "_loop_pass_index", None) is None
+            and getattr(other, "_loop_pass_index", None) is not None
+        ):
+            self._loop_pass_index = other._loop_pass_index
 
         if sample_keys is None or sample_positions is None:
             self.kv_cache.extend(other.kv_cache)
@@ -1498,6 +1513,13 @@ class BatchQSAKVCache:
             norm_idx = idx + batch_size if idx < 0 else idx
             if 0 <= norm_idx < batch_size:
                 cache._loop_passes = passes[norm_idx]
+        req_pass = getattr(self, "_loop_pass_index", None)
+        if req_pass is not None:
+            cache._loop_pass_index = req_pass
+            if cache._loop_passes is not None and int(cache._loop_passes) < int(
+                req_pass
+            ):
+                return cache
         base = self.kv_cache.extract(idx)
         cache.keys, cache.values, cache.offset = base.keys, base.values, base.offset
         # Caller-sized copy, as in QSAKVCache.extract: its first append rounds
@@ -1573,6 +1595,10 @@ class BatchQSAKVCache:
                         for row_idx, empty_row in enumerate(empty_rows):
                             if row_idx < len(passes):
                                 empty_row._loop_passes = passes[row_idx]
+                    req_pass = getattr(cache, "_loop_pass_index", None)
+                    if req_pass is not None:
+                        for empty_row in empty_rows:
+                            empty_row._loop_pass_index = req_pass
                     rows.extend(empty_rows)
                 else:
                     rows.extend(cache.extract(idx) for idx in range(batch_size))
@@ -1624,6 +1650,14 @@ class BatchQSAKVCache:
         row_passes = [getattr(row, "_loop_passes", None) for row in rows]
         if any(rp is not None for rp in row_passes):
             out._loop_passes = row_passes
+        out._loop_pass_index = next(
+            (
+                getattr(r, "_loop_pass_index", None)
+                for r in rows
+                if getattr(r, "_loop_pass_index", None) is not None
+            ),
+            None,
+        )
         sample = next((row for row in rows if row.index_keys is not None), None)
         if sample is None:
             return out
@@ -6482,6 +6516,7 @@ class Qwen4ExpModel(nn.Module):
             i for i, layer in enumerate(self.layers) if "ple" in layer
         )
         self.loop: Optional[LoopAdapter] = None
+        self._loop_has_coda_lora: Optional[bool] = None
 
     def attach_loop(
         self,
@@ -6532,6 +6567,7 @@ class Qwen4ExpModel(nn.Module):
                 else "",
             )
         self.loop = loop
+        self._loop_has_coda_lora = bool(loop.lora_sites("coda"))
         self._omlx_loop_signature = loop.signature
 
     def _run_loop_segment(
@@ -6683,7 +6719,9 @@ class Qwen4ExpModel(nn.Module):
         if loop_passes is None:
             loop_passes = _REQUEST_LOOP_PASSES.get()
         if loop_passes is not None:
-            if isinstance(loop_passes, int):
+            if isinstance(loop_passes, (int, np.integer)) and not isinstance(
+                loop_passes, bool
+            ):
                 return _clamp(loop_passes)
             if isinstance(loop_passes, mx.array):
                 vals = [_clamp(v) for v in loop_passes.reshape(-1).tolist()]
@@ -6710,7 +6748,7 @@ class Qwen4ExpModel(nn.Module):
         raw = getattr(carrier, "_loop_passes", None)
         if raw is None:
             return T
-        if isinstance(raw, int):
+        if isinstance(raw, (int, np.integer)) and not isinstance(raw, bool):
             return _clamp(raw)
         if isinstance(raw, list):
             vals = [_clamp(v) for v in raw]
@@ -6722,6 +6760,89 @@ class Qwen4ExpModel(nn.Module):
                 return vals
             return T
         return T
+
+    @staticmethod
+    def _reset_single_inactive_cache(c: Any, batch_size: int) -> None:
+        if isinstance(c, BatchQSAQuantizedKVCache):
+            kv = c.kv_cache
+            if (
+                kv.keys is not None
+                or c.index_keys is not None
+                or c._pooled_bank is not None
+                or c._qsa_tail is not None
+                or int(kv._idx) != 0
+            ):
+                c.kv_cache = BatchQuantizedKVCache(
+                    [0] * batch_size, group_size=c.group_size, bits=c.bits
+                )
+                c.index_keys = None
+                c.index_position_ids = None
+                c.index_offset = 0
+                c._pooled_bank = None
+                c._qsa_tail = None
+                c._qsa_tail_ok = False
+                c._index_capacity_managed = False
+            return
+        if isinstance(c, BatchQSAKVCache):
+            kv = c.kv_cache
+            if (
+                kv.keys is not None
+                or c.index_keys is not None
+                or c._pooled_bank is not None
+                or c._qsa_tail is not None
+                or int(kv._idx) != 0
+            ):
+                c.kv_cache = BatchKVCache([0] * batch_size)
+                c.index_keys = None
+                c.index_position_ids = None
+                c.index_offset = 0
+                c._pooled_bank = None
+                c._qsa_tail = None
+                c._qsa_tail_ok = False
+                c._index_capacity_managed = False
+            return
+        if isinstance(c, (QSAQuantizedKVCache, QSAKVCache)):
+            if c.keys is not None or c.index_keys is not None or int(c.offset) != 0:
+                c.keys = None
+                c.values = None
+                c.offset = 0
+                c._init_indexer_cache()
+            return
+        inner = getattr(c, "_inner", c)
+        if hasattr(inner, "cache") and isinstance(inner.cache, list):
+            has_state = any(slot is not None for slot in inner.cache)
+            if (
+                has_state
+                or getattr(inner, "left_padding", None) is not None
+                or getattr(inner, "lengths", None) is not None
+            ):
+                inner.cache = [None] * len(inner.cache)
+                inner.left_padding = (
+                    mx.zeros((batch_size,), dtype=mx.int32)
+                    if batch_size > 1
+                    else None
+                )
+                inner.lengths = None
+
+    def _reset_inactive_loop_caches(
+        self,
+        cache: list[Any] | None,
+        max_p: int,
+        batch_size: int,
+    ) -> None:
+        if self.loop is None or not cache:
+            return
+        cs, ce, T = self.loop.core_start, self.loop.core_end, self.loop.num_passes
+        if max_p >= T:
+            return
+        n_core = ce - cs
+        n_coda = len(self.layers) - ce
+        n_cache = cs + T * n_core + n_coda
+        if len(cache) < n_cache:
+            return
+        for c in cache[cs + max_p * n_core : cs + T * n_core]:
+            if c is not None:
+                self._reset_single_inactive_cache(c, batch_size)
 
     def _active_loop_caches(
         self,
@@ -6800,6 +6921,10 @@ class Qwen4ExpModel(nn.Module):
         core_caches = [
             cache[cs + p * n_core : cs + (p + 1) * n_core] for p in range(T)
         ]
+        for p in range(1, T):
+            for c in core_caches[p]:
+                if c is not None:
+                    c._loop_pass_index = p + 1
         coda_cache = cache[cs + T * n_core :]
 
         hidden_states = (
@@ -7123,7 +7248,15 @@ class Qwen4ExpModel(nn.Module):
                 inputs.shape[0] if inputs is not None else inputs_embeds.shape[0]
             )
             eff = self._resolve_loop_passes(cache, batch_size, loop_passes)
-            if isinstance(eff, int) and eff == 1 and not self.loop.lora_sites("coda"):
+            max_p = eff if isinstance(eff, int) else max(eff)
+            if max_p < self.loop.num_passes:
+                self._reset_inactive_loop_caches(cache, max_p, batch_size)
+            has_coda_lora = (
+                self._loop_has_coda_lora
+                if self._loop_has_coda_lora is not None
+                else bool(self.loop.lora_sites("coda"))
+            )
+            if isinstance(eff, int) and eff == 1 and not has_coda_lora:
                 cs, ce, T = (
                     self.loop.core_start,
                     self.loop.core_end,
@@ -7601,6 +7734,14 @@ class LanguageModel(Qwen3_5LanguageModel):
                 caches.append(ArraysCache(size=4 if "ple" in layer else 2))
             else:
                 caches.append(QSAKVCache())
+        loop = getattr(self.model, "loop", None)
+        if loop is not None:
+            cs, ce, T = loop.core_start, loop.core_end, loop.num_passes
+            n_core = ce - cs
+            if len(caches) >= cs + T * n_core:
+                for p in range(1, T):
+                    for slot in caches[cs + p * n_core : cs + (p + 1) * n_core]:
+                        slot._loop_pass_index = p + 1
         return caches
 
     @staticmethod
@@ -7664,20 +7805,21 @@ class LanguageModel(Qwen3_5LanguageModel):
     def rollback_speculative_cache(self, caches, gdn_states, accepted, block_size):
         """Restore PLE state to the accepted prefix after inherited rollback."""
         accepted_values = self._normalize_accepted_counts(accepted)
+        active_caches = self.model._active_loop_caches(caches, len(accepted_values))
 
         pending = []
         try:
-            for cache in caches:
+            for cache in active_caches:
                 snapshot = getattr(cache, "_qwen4_exp_ple_speculative_state", None)
                 if snapshot is None:
                     continue
                 self._validate_ple_snapshot(snapshot, accepted_values)
                 pending.append((cache, snapshot))
             result = super().rollback_speculative_cache(
-                caches, gdn_states, accepted, block_size
+                active_caches, gdn_states, accepted, block_size
             )
             for cache, snapshot in pending:
                 self._restore_ple_state(cache, snapshot, accepted_values)
             return result
         finally:
-            self._discard_ple_snapshots(caches)
+            self._discard_ple_snapshots(active_caches)
