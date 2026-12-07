@@ -5011,7 +5011,7 @@ def test_looped_qwen4_exp_scheduler_full_lifecycle_depth_namespaced_prefix_cache
 
     class _Adapter:
         def __init__(self, lm):
-            self.language_model = lm
+            self._language_model = lm
             self.layers = lm.layers
             self.make_cache = lm.make_cache
             self.args = lm.args
@@ -5023,7 +5023,7 @@ def test_looped_qwen4_exp_scheduler_full_lifecycle_depth_namespaced_prefix_cache
             )
 
         def __call__(self, *a, **kw):
-            return self.language_model(*a, **kw).logits
+            return self._language_model(*a, **kw).logits
 
     class _Tok:
         eos_token_id = 0

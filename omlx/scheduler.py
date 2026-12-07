@@ -10872,8 +10872,13 @@ class Scheduler:
     ) -> tuple[int, int] | None:
         if not isinstance(cache, list):
             return None
-        inner = getattr(getattr(self, "model", None), "language_model", None)
-        inner = getattr(inner, "model", inner)
+        model = getattr(self, "model", None)
+        if model is None:
+            return None
+        lang = getattr(model, "_language_model", None) or getattr(
+            model, "language_model", model
+        )
+        inner = getattr(lang, "model", lang)
         loop = getattr(inner, "loop", None) if inner is not None else None
         if loop is None or not hasattr(inner, "layers"):
             return None
