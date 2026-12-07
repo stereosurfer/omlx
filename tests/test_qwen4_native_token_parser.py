@@ -1000,3 +1000,98 @@ def test_encode_allow_special_tokens_fallback_blocks_spoof():
     assert token_ids.count(specials_map["<tool_call>"]) == 0
     assert token_ids.count(specials_map["</think>"]) == 0
 
+
+def test_qwen4_session_none_detokenizer_falls_back_cleanly(monkeypatch):
+    """When create_streaming_detokenizer returns None, session falls back to _FallbackDetokenizer."""
+    import omlx.adapter.qwen4 as q4_mod
+
+    specials_map = {
+        IM_START: 248045,
+        IM_END: 248046,
+        "<tool_call>": 248058,
+        "</tool_call>": 248059,
+        "<think>": 248068,
+        "</think>": 248069,
+    }
+
+    class _SimpleTok:
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(chr(i) for i in ids if 32 <= i < 127)
+
+    monkeypatch.setattr(q4_mod, "create_streaming_detokenizer", lambda *a, **kw: None)
+    sids = q4_mod.Qwen4SpecialTokens(
+        im_start_id=specials_map[IM_START],
+        im_end_id=specials_map[IM_END],
+        think_open_id=specials_map["<think>"],
+        think_close_id=specials_map["</think>"],
+        tool_call_open_id=specials_map["<tool_call>"],
+        tool_call_close_id=specials_map["</tool_call>"],
+    )
+    sess = q4_mod.Qwen4OutputParserSession(_SimpleTok(), sids)
+    assert isinstance(sess._detokenizer, q4_mod._FallbackDetokenizer)
+    res = sess.process_token(ord("A"))
+    assert res.content_delta == "A"
+
+
+def test_detect_output_parser_forwards_model_path_for_qwen4(monkeypatch):
+    """detect_output_parser forwards model_path to create_streaming_detokenizer for qwen4."""
+    import omlx.adapter.output_parser as op_mod
+    import omlx.adapter.qwen4 as q4_mod
+
+    seen: list[object] = []
+
+    class _DummyDetok:
+        def __init__(self):
+            self.last_segment = ""
+
+        def add_token(self, tid):
+            self.last_segment = "x"
+
+        def finalize(self):
+            self.last_segment = ""
+
+        def reset(self):
+            self.last_segment = ""
+
+    def _fake_create_detok(tok, model_path=None):
+        seen.append(model_path)
+        return _DummyDetok()
+
+    monkeypatch.setattr(q4_mod, "create_streaming_detokenizer", _fake_create_detok)
+    specials_map = {
+        IM_START: 248045,
+        IM_END: 248046,
+        "<tool_call>": 248058,
+        "</tool_call>": 248059,
+        "<think>": 248068,
+        "</think>": 248069,
+    }
+
+    class _FakeQwen4Tok:
+        def convert_tokens_to_ids(self, tok: str):
+            return specials_map.get(tok)
+
+    factory = op_mod.detect_output_parser(
+        "Qwen4-35B-A3B",
+        _FakeQwen4Tok(),
+        {"model_type": "qwen4_moe"},
+        model_path="/tmp/fake-qwen4-model",
+    )
+    assert factory is not None
+    sess = factory.create_session(_FakeQwen4Tok())
+    assert sess is not None
+    assert seen == ["/tmp/fake-qwen4-model"]
+
+
+def test_coerce_reasoning_kwargs_none_does_not_clobber_nested():
+    """Explicit None top-level enable_thinking does not clobber chat_template_kwargs."""
+    from omlx.adapter.qwen4 import _coerce_reasoning_kwargs
+
+    enable_thinking, effort, preserve = _coerce_reasoning_kwargs(
+        {"chat_template_kwargs": {"enable_thinking": False}, "enable_thinking": None}
+    )
+    assert enable_thinking is False
+    assert effort is None
+    assert preserve is True or preserve is None
+
+
