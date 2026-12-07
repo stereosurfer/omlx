@@ -288,3 +288,38 @@ def test_scheduler_wires_route_bc_processors_with_vlm_mtp_support():
     assert all(supports_vlm_mtp_processing(p) for p in procs)
     assert procs[1]._soft_prompt_ids == [10, 11, 12]
     assert procs[1]._loop_ngram_size == 16
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="mlx not available")
+def test_sampling_params_thinking_controls_default_off():
+    sp = SamplingParams(max_tokens=1024)
+    assert sp.thinking_budget is None
+    assert sp.thinking_soft_close is False
+    assert sp.thinking_soft_prompt is None
+    assert sp.thinking_soft_grace_tokens is None
+    assert sp.thinking_loop_ngram_size == 0
+    assert sp.thinking_presence_penalty == 0.0
+
+    sched = Scheduler.__new__(Scheduler)
+    sched._model_suppress_tokens = []
+    sched._xtc_special_tokens = []
+    sched._generation_config_eos = None
+    tok = MagicMock()
+    tok.name_or_path = "Qwen/Qwen4-35B-A3B"
+    tok.think_start_id = THINK_START
+    tok.think_end_id = THINK_END
+    tok.eos_token_id = 2
+    tok.eos_token_ids = [2]
+    tok.eot_token = None
+    sched.tokenizer = tok
+    sched._output_parser_factory = OutputParserFactory(
+        kind="qwen",
+        create_session=MagicMock(),
+        thinking_start_text="<think>",
+        thinking_end_text="</think>",
+    )
+
+    req = Request(request_id="r_default_off", prompt="hi", sampling_params=sp)
+    req.needs_think_prefix = True
+    _, procs = sched._build_sampler_and_processors(req.sampling_params, req)
+    assert procs == []
