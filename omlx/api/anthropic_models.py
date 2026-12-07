@@ -244,6 +244,8 @@ class MessagesRequest(BaseModel):
     output_config: OutputConfig | None = None
     # Chat template kwargs (e.g. enable_thinking, reasoning_effort)
     chat_template_kwargs: dict[str, Any] | None = None
+    # Per-request recurrent loop depth override for looped checkpoints (None = model default)
+    loop_passes: int | None = Field(default=None, ge=1, le=16)
 
 
 # =============================================================================

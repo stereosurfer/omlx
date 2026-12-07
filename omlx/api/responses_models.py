@@ -126,6 +126,8 @@ class ResponsesRequest(BaseModel):
     seed: Optional[int] = None
     # Chat template kwargs (e.g. enable_thinking, reasoning_effort)
     chat_template_kwargs: Optional[Dict[str, Any]] = None
+    # Per-request recurrent loop depth override for looped checkpoints (None = model default)
+    loop_passes: Optional[int] = Field(default=None, ge=1, le=16)
 
     model_config = {"extra": "allow"}
 
