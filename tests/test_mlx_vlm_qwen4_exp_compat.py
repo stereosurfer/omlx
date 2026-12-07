@@ -4999,4 +4999,95 @@ def test_looped_qwen4_exp_depth_namespaced_prefix_cache_and_dflash(tmp_path, spl
     assert drafter.prepare_request("req_t1_new", list(range(12)), 8, loop_passes=1) == 4
 
 
+def test_looped_qwen4_exp_scheduler_full_lifecycle_depth_namespaced_prefix_cache(tmp_path):
+    """End-to-end Scheduler lifecycle through _validate_cache and SSD reload for T=1 and T=3."""
+    import time as _t
+    from omlx.models.vlm import VLMModelAdapter
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import Scheduler, SchedulerConfig
+
+    language = _loop_language_model(head_dim=64)
+    _attach_test_loop(language, tmp_path, omega=0.0)
+
+    class _Adapter:
+        def __init__(self, lm):
+            self.language_model = lm
+            self.layers = lm.layers
+            self.make_cache = lm.make_cache
+            self.args = lm.args
+            self.config = lm.config
+
+        def restore_cache(self, caches):
+            return VLMModelAdapter.restore_cache(
+                SimpleNamespace(make_cache=self.make_cache), caches
+            )
+
+        def __call__(self, *a, **kw):
+            return self.language_model(*a, **kw).logits
+
+    class _Tok:
+        eos_token_id = 0
+        eos_token_ids = {0}
+
+        def decode(self, ids, **_kw):
+            return " ".join(map(str, ids))
+
+        def encode(self, _s, **_kw):
+            return list(range(1, 11))
+
+    cfg = SchedulerConfig(
+        paged_ssd_cache_dir=str(tmp_path / "ssd"),
+        hot_cache_max_size=16 * 1024**2,
+        paged_cache_block_size=4,
+        max_num_seqs=4,
+        model_name="synth-loop-lifecycle",
+        model_path=str(tmp_path),
+    )
+    sched = Scheduler(model=_Adapter(language), tokenizer=_Tok(), config=cfg)
+    try:
+        toks = list(range(1, 11))
+
+        def _run_req(tag: str, lp: int) -> Request:
+            req = Request(
+                request_id=tag,
+                prompt="hello",
+                prompt_token_ids=list(toks),
+                sampling_params=SamplingParams(max_tokens=4, temperature=0.0, loop_passes=lp),
+            )
+            sched.add_request(req)
+            while sched.has_requests():
+                sched.step()
+            deadline = _t.monotonic() + 5.0
+            while sched._inflight_store_futures and _t.monotonic() < deadline:
+                sched.step()
+                _t.sleep(0.01)
+            if sched.paged_ssd_cache_manager is not None:
+                assert sched.paged_ssd_cache_manager.wait_for_pending_writes(5.0)
+            return req
+
+        r_t1_cold = _run_req("t1_cold", 1)
+        assert r_t1_cold.cached_tokens == 0
+
+        r_t3_cold = _run_req("t3_cold", 3)
+        assert r_t3_cold.cached_tokens == 0
+
+        r_t1_warm = _run_req("t1_warm", 1)
+        assert r_t1_warm.cached_tokens == 9
+        assert r_t1_warm.output_token_ids == r_t1_cold.output_token_ids
+
+        r_t3_warm = _run_req("t3_warm", 3)
+        assert r_t3_warm.cached_tokens == 9
+        assert r_t3_warm.output_token_ids == r_t3_cold.output_token_ids
+
+        sched.paged_ssd_cache_manager.clear_hot_cache()
+        assert sched.paged_ssd_cache_manager.wait_for_pending_writes(5.0)
+
+        r_t1_ssd = _run_req("t1_ssd", 1)
+        assert r_t1_ssd.cached_tokens == 9
+        assert r_t1_ssd.output_token_ids == r_t1_cold.output_token_ids
+    finally:
+        sched.shutdown()
+
+
+
 

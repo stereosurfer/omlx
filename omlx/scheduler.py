@@ -10701,10 +10701,15 @@ class Scheduler:
         # Composite caches use their leading token-position leaf; later
         # members may count pooled windows instead. Unknown positions cannot
         # establish that recurrent state matches the emitted token sequence.
+        inactive_range = self._inactive_loop_slot_range(cache, request=request)
         offsets = [
             offset
-            for layer in cache
-            if (offset := _first_leaf_cache_offset(layer)) is not None
+            for layer_idx, layer in enumerate(cache)
+            if not (
+                inactive_range is not None
+                and inactive_range[0] <= layer_idx < inactive_range[1]
+            )
+            and (offset := _first_leaf_cache_offset(layer)) is not None
         ]
         if not offsets or any(offset != token_count for offset in offsets):
             return
@@ -10862,7 +10867,46 @@ class Scheduler:
         )
         return token_sequence, live_cache, live_model_config, None
 
-    def _validate_cache(self, cache: Any) -> bool:
+    def _inactive_loop_slot_range(
+        self, cache: Any, request: Optional[Request] = None
+    ) -> tuple[int, int] | None:
+        if not isinstance(cache, list):
+            return None
+        inner = getattr(getattr(self, "model", None), "language_model", None)
+        inner = getattr(inner, "model", inner)
+        loop = getattr(inner, "loop", None) if inner is not None else None
+        if loop is None or not hasattr(inner, "layers"):
+            return None
+        cs = getattr(loop, "core_start", None)
+        ce = getattr(loop, "core_end", None)
+        T = getattr(loop, "num_passes", None)
+        if (
+            not (isinstance(cs, int) and isinstance(ce, int) and isinstance(T, int))
+            or isinstance(cs, bool)
+            or isinstance(ce, bool)
+            or isinstance(T, bool)
+        ):
+            return None
+        n_core = ce - cs
+        n_coda = len(inner.layers) - ce
+        if len(cache) < cs + T * n_core + n_coda:
+            return None
+        eff = (
+            self._resolve_request_loop_passes(request)
+            if request is not None
+            else (
+                inner._resolve_loop_passes(cache, 1)
+                if hasattr(inner, "_resolve_loop_passes")
+                else None
+            )
+        )
+        if isinstance(eff, int) and eff < T:
+            return (cs + eff * n_core, cs + T * n_core)
+        return None
+
+    def _validate_cache(
+        self, cache: Any, request: Optional[Request] = None
+    ) -> bool:
         """
         Validate that a cache object is usable.
 
@@ -10905,10 +10949,17 @@ class Scheduler:
                     ):
                         return False
 
+            inactive_range = self._inactive_loop_slot_range(cache, request=request)
+
             # Check each layer
-            for layer_cache in cache:
+            for layer_idx, layer_cache in enumerate(cache):
                 if layer_cache is None:
                     return False
+                if (
+                    inactive_range is not None
+                    and inactive_range[0] <= layer_idx < inactive_range[1]
+                ):
+                    continue
                 # Check if layer has expected structure
                 # RotatingKVCache may have keys=None (legacy) or zero-length
                 # keys (hybrid window padding). Both are valid empty states
@@ -11106,22 +11157,7 @@ class Scheduler:
             except Exception as e:
                 logger.debug(f"Failed to build ModelCacheConfig: {e}")
 
-        inactive_loop_range = None
-        inner = getattr(getattr(self, "model", None), "language_model", None)
-        inner = getattr(inner, "model", inner)
-        loop = getattr(inner, "loop", None) if inner is not None else None
-        if (
-            loop is not None
-            and hasattr(inner, "_resolve_loop_passes")
-            and hasattr(inner, "layers")
-        ):
-            cs, ce, T = loop.core_start, loop.core_end, loop.num_passes
-            n_core = ce - cs
-            n_coda = len(inner.layers) - ce
-            if len(raw_cache) >= cs + T * n_core + n_coda:
-                eff = inner._resolve_loop_passes(raw_cache, 1)
-                if isinstance(eff, int) and eff < T:
-                    inactive_loop_range = (cs + eff * n_core, cs + T * n_core)
+        inactive_loop_range = self._inactive_loop_slot_range(raw_cache)
 
         extracted = []
         for layer_idx, layer_cache in enumerate(raw_cache):
@@ -11946,6 +11982,20 @@ class Scheduler:
         for cache_obj in prompt_cache:
             if cache_obj is not None and hasattr(cache_obj, "_loop_passes"):
                 cache_obj._loop_passes = eff
+        cs = getattr(loop, "core_start", None)
+        ce = getattr(loop, "core_end", None)
+        if (
+            isinstance(cs, int)
+            and isinstance(ce, int)
+            and not isinstance(cs, bool)
+            and not isinstance(ce, bool)
+        ):
+            n_core = ce - cs
+            if len(prompt_cache) >= cs + max_passes * n_core:
+                for p in range(1, max_passes):
+                    for slot in prompt_cache[cs + p * n_core : cs + (p + 1) * n_core]:
+                        if slot is not None:
+                            slot._loop_pass_index = p + 1
 
     def _request_bypasses_prefix_cache_for_loop_cd(self, request: Request) -> bool:
         return self._model_loop_cd_active() and not bool(
@@ -14407,7 +14457,9 @@ class Scheduler:
             cache_to_use = request.prompt_cache  # May be None
 
             # Validate cache before using it
-            if cache_to_use is not None and not self._validate_cache(cache_to_use):
+            if cache_to_use is not None and not self._validate_cache(
+                cache_to_use, request=request
+            ):
                 logger.debug(
                     f"Request {request.request_id}: invalid cache detected, "
                     f"proceeding without cache"
