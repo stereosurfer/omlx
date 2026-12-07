@@ -6,7 +6,7 @@ This branch (**`stereosurfer-qwen4-loop-mtp`**) packages StereoSurfer's complete
 
 ---
 
-## Included Patch Stack (`origin/main@546aa68` [includes merged `#6021` `ae58f5f7`] + 8 Feature/Fix Groups)
+## Included Patch Stack (`origin/main@546aa68` [includes merged `#6021` `ae58f5f7`] + 9 Feature/Fix Groups)
 
 1. **`df9b7e2`** ([`jundot/omlx#6015`](https://github.com/jundot/omlx/pull/6015), PR head `5efc370`): `affine4` / `affine8` KV cache quantization support on Qwen4 QSA layers, plus `batched_rows_attention` guard for `BatchQSAQuantizedKVCache`.
 2. **`1ba3a16`** ([`jundot/omlx#6023`](https://github.com/jundot/omlx/pull/6023)): Prefix-cache boundary tail promotion (`8.93×` faster repeat TTFT, `0 B` extra SSD on one-off prompts).
@@ -18,6 +18,7 @@ This branch (**`stereosurfer-qwen4-loop-mtp`**) packages StereoSurfer's complete
 6. **`8bc243a`**: **72L Looped + Bit-Exact `DFlash2`** (`capture_layer_ids` / `draft_capture` across prelude, pass-0 boundary, final core pass `p == T - 1`, and coda; `183 passed` across `test_mlx_vlm_qwen4_exp_compat.py` + `test_dflash_batched.py`).
 7. **`987dcf9..443f552`**: **Skinny NAX 8-bit & Batched Verify Prerequisites** — 8-bit `group_size=128` skinny QMM (`7..8`-row verify), batched MoE verify/decode acceleration, `DFlash` prefill seed capture bounding (`#5901`), and opt-in `OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY=1` (`verify_rows >= 6`).
 8. **`1fcb906`**: **Consolidated M5 Max Metal 4 NAX Stack (`OMLX_QWEN4_M5_NAX_UNIFIED=1`, default ON)** — Expert-deduplicated MoE NAX verify (`arniwesth/omlx#1`), 3-launch NAX HC verify (`arniwesth/omlx#3`), leak-free batched-only GDN sigmoid mega-kernel (`batch * Hv >= 60`, `arniwesth/omlx#4/#5`), `>= 16384` sparse-only QSA NAX (`sparse_gqa_attention` + `sparse_gqa_attention_batched`, `arniwesth/omlx#4/#5`, `jundot/omlx#6049`), short MoE sorted QMV (`jundot/omlx#6032`), and pruned positive-only M5 row-exact tiles (`jundot/omlx#5943/#5956/#5935`).
+9. **`fa3ef6f..43cc84e`**: **Single-Resident Request-Level Dynamic Loop Depth (`T=1..T`) & Option B Depth-Namespaced Prefix Cache** — Per-request `loop_passes` / `loop_non_thinking_passes` / `reasoning_effort` routing with zero-overhead 40L fast path (`eff == 1`), mixed-batch `[1,2,3]` inactive-pass sanitization + surgical `ArraysCache` empty-slot safety, depth-namespaced Prefix Cache (`loop_passes:<T_eff>`) across Hot / Flat SSD V3 / Split-GDN SSD (`_inactive_loop_slot_range` with `VLMModelAdapter`), and `loop_passes`-isolated DFlash2 `_KeptContext`.
 
 ---
 
@@ -145,5 +146,15 @@ Verified across the `131,072`-token `qsa_fast.py` block-select boundary using 5-
 | **`32K`** | **Single-Row Fast** | `4881.7` (`+0.41%`) | **`63.16 (+14.82%)`** | **exact** | `10.19`* (`[26.68, 75.05]`, wall `-2.55%`) | `24.101 / 24.247 GiB` |
 
 > *In `32K c=2` Single-Row Fast, request 0 naturally early-stopped at 44 completion tokens (`finish_reason: stop` vs 123 in baseline), reducing aggregate tokens/wall despite higher per-request decode speeds (`[26.68, 75.05]` vs `[15.61, 63.78] tok/s`) and `-2.55%` shorter wall time.*
+
+### 7. Single-Resident Request-Level Dynamic Loop Depth (`T=1/2/3` + Option B Prefix Cache)
+Verified on Apple M5 Max (`mlx 0.33.0+gdn5074`, `Qwen4-35B-A3B-Uncensored-oQ4e-loop72` + `DFlash2`, `256` tokens at `c=1` and `192` tokens/row at `c=4`):
+- **Single-Resident Peak Memory:** `loop72` + `DFlash2` `22.823 GiB` (`3.65s` load) vs standalone `40L` `22.043 GiB` (`2.23s` load) — only `+0.78 GiB` overhead.
+- **`c=1` No-DFlash2:** `T=1` `117.03 tok/s` vs `T=3` `65.76 tok/s` (`+78.0%`).
+- **`c=1` DFlash2:** `T=1` `247.48 tok/s` (`98.1%` of standalone `40L` `252.36 tok/s`, `+79.3%` vs `T=3` `137.99 tok/s`), `T=2` `181.77 tok/s`; non-thinking auto `T=1` `183.51 tok/s`, explicit `T=1` (`cached=36`) `190.52 tok/s` vs standalone `40L` `184.71 tok/s`.
+- **`c=4` DFlash2:** `T=1` `328.50 agg tok/s` (standalone `40L` `369.08`), mixed `[1,1,3,3]` `235.37 agg tok/s`, `T=3` `209.25 agg tok/s`.
+- **Bit-Exact Parity:** A1 (`loop72 T=1` vs standalone `40L`) 100% SHA-256 exact across `c=1` thinking/direct/auto-non-thinking and `c=4` (`4/4` rows); A4 concurrent rebound (`[1,3] -> T=1 solo -> join T=3`) 100% SHA-256 exact (`token_match_rate = 1.0`).
+- **Option B Depth-Namespaced Prefix Cache (`506` tokens, Hot + SSD):** `t1_cold=0`, `t3_after_t1=0` (cross-depth miss isolation), `t1_warm=505` (`0.0162s` TTFT, `13.0x` speedup), `t3_warm=505` (`0.0260s`), `t1_ssd=505` (`0.0255s`), `t3_ssd=505` (`0.0459s`), all warm & SSD runs `sha_match=true`.
+- **Routing & Hygiene:** API/Scheduler routing (`think=3`, `direct=1`, `classifier=1`, `hot_clear=2`) passed with zero MTP/rollback/batch warnings (`0, 0, 0`).
 
 > **Disclosures:** Benchmarks above ran on a 4-bit uncensored checkpoint (`dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp`) rather than upstream FP8 weights. The 183-task accuracy table ran at default `loop_cd_omega=0.0`, while optional `LoopCD-Hidden` (`ω=0.15`) runtime control is implemented in `1eee2b7` and evaluated above.
