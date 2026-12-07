@@ -33,6 +33,12 @@ UNIVERSAL_PROFILE_FIELDS = (
     "cache_reasoning_output",
     "thinking_budget_enabled",
     "thinking_budget_tokens",
+    "thinking_soft_close",
+    "thinking_soft_prompt",
+    "thinking_soft_grace_tokens",
+    "thinking_loop_ngram_size",
+    "thinking_loop_max_repeats",
+    "thinking_presence_penalty",
     "gpu_power_limit_w",
     "reasoning_parser",
     "guided_grammar_enabled",
@@ -95,12 +101,11 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "loop_cd_ref",
     "loop_passes",
     "loop_non_thinking_passes",
-    "thinking_soft_close",
-    "thinking_soft_prompt",
-    "thinking_soft_grace_tokens",
-    "thinking_loop_ngram_size",
-    "thinking_loop_max_repeats",
-    "thinking_presence_penalty",
+)
+
+REQUEST_TIME_MODEL_SPECIFIC_FIELDS = (
+    "loop_passes",
+    "loop_non_thinking_passes",
 )
 
 # Excluded — never stored in a profile or template.
@@ -141,6 +146,9 @@ EXCLUDED_FROM_PROFILES = frozenset(
 
 UNIVERSAL_FIELDS_SET = frozenset(UNIVERSAL_PROFILE_FIELDS)
 PROFILE_FIELDS_SET = UNIVERSAL_FIELDS_SET | frozenset(MODEL_SPECIFIC_PROFILE_FIELDS)
+REQUEST_TIME_PROFILE_FIELDS_SET = UNIVERSAL_FIELDS_SET | frozenset(
+    REQUEST_TIME_MODEL_SPECIFIC_FIELDS
+)
 
 
 # Fields renamed after a release; stored records and uploaded recipes may
@@ -181,6 +189,11 @@ def _filter_and_sanitize(
 def filter_universal_fields(data: dict[str, Any]) -> dict[str, Any]:
     """Return a new dict of UNIVERSAL_PROFILE_FIELDS keys with real values."""
     return _filter_and_sanitize(data, UNIVERSAL_FIELDS_SET)
+
+
+def filter_request_time_profile_fields(data: dict[str, Any]) -> dict[str, Any]:
+    """Return request-time profile overrides (universal + per-request loop depth)."""
+    return _filter_and_sanitize(data, REQUEST_TIME_PROFILE_FIELDS_SET)
 
 
 def normalize_turboquant_kv_bits(value: Any) -> Any:

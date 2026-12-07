@@ -22,6 +22,7 @@ from .model_profiles import (
     RENAMED_FIELDS,
     UNIVERSAL_FIELDS_SET,
     filter_profile_fields,
+    filter_request_time_profile_fields,
     filter_universal_fields,
     normalize_turboquant_kv_bits,
     rename_legacy_fields,
@@ -1456,11 +1457,13 @@ class ModelSettingsManager:
     ) -> ModelSettings:
         base = self._settings.get(model_id)
         merged = base.to_dict() if base is not None else {}
-        # Request-time settings still use only universal fields. Engine-
-        # construction fields are handled separately by
+        # Request-time settings include universal fields plus request-time loop depth.
+        # Engine-construction fields are handled separately by
         # get_exposed_profile_runtime_settings_for_request(), which can
         # trigger an engine variant reload without persisting base settings.
-        merged.update(filter_universal_fields(profile.get("settings", {}) or {}))
+        merged.update(
+            filter_request_time_profile_fields(profile.get("settings", {}) or {})
+        )
         # A profile overriding penalties / grammar / thinking budget on a
         # vlm_mtp base model would make __post_init__ raise on this
         # request-time merge; drop vlm_mtp for the merged view instead.
