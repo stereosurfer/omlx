@@ -16,7 +16,15 @@ import mlx.nn as nn
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from . import kernels, selection, variants
-from .depth import DepthStats, DraftDepthController
+from . import suffix_lookup as suffix_mod
+from .depth import (
+    DepthStats,
+    DraftDepthController,
+    confidence_prefix_length,
+    extract_draft_confidences,
+    resolve_conf_mode,
+    resolve_min_conf,
+)
 
 # Finished requests whose drafter context stays available for prefix hits.
 _KEPT_REQUESTS = 32
@@ -89,6 +97,7 @@ class _Predraft:
     unfed: list[int]
     proposals: list[tuple]
     contexts: list[mx.array] = field(default_factory=list)
+    confs: list[Any] = field(default_factory=list)
 
 
 def _pad_ring(array: mx.array, capacity: int, axis: int, fill: int = 0) -> mx.array:
@@ -122,6 +131,9 @@ class DFlashDrafter:
         mask_embedding: mx.array | None = None,
         post_softcap: float | None = None,
         valid_vocab_size: int | None = None,
+        min_conf: float | None = None,
+        conf_mode: str | None = None,
+        suffix_lookup: bool | None = None,
     ):
         self.model = model
         self.source_path = source_path
@@ -132,6 +144,11 @@ class DFlashDrafter:
         self.mask_embedding = mask_embedding
         self.post_softcap = float(post_softcap) if post_softcap else None
         self.valid_vocab_size = int(valid_vocab_size) if valid_vocab_size else None
+        self.min_conf = resolve_min_conf(min_conf)
+        self.conf_mode = resolve_conf_mode(conf_mode)
+        self.suffix_lookup_enabled = suffix_mod.resolve_suffix_lookup_enabled(
+            suffix_lookup
+        )
         self.target_layer_ids: list[int] = [
             int(i) for i in model.config.target_layer_ids
         ]
@@ -173,6 +190,18 @@ class DFlashDrafter:
         # A context copy that fills the block may replace the drafted block
         # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
+        self.suffix_lookup: suffix_mod.SuffixLookupManager | None = (
+            suffix_mod.SuffixLookupManager(
+                min_match=suffix_mod.resolve_suffix_min_match(),
+                max_match=suffix_mod.resolve_suffix_max_match(),
+                max_drafts=suffix_mod.resolve_suffix_max_drafts(
+                    default_depth=max(self.depth, 7)
+                ),
+                margin=suffix_mod.resolve_suffix_margin(),
+            )
+            if self.suffix_lookup_enabled
+            else None
+        )
 
     @property
     def window(self) -> int:
@@ -200,7 +229,12 @@ class DFlashDrafter:
     def depth_controller_factory(self, gen_batch):
         """Depth controller maker for greedy requests of a causal DFlash2 checkpoint."""
         causal = getattr(self.model.config, "is_causal", False)
-        if not (self.kind == "dflash2" and causal and bg._is_greedy(gen_batch)):
+        if not (
+            self.adaptive
+            and self.kind == "dflash2"
+            and causal
+            and bg._is_greedy(gen_batch)
+        ):
             return None
         if self._depth_stats is None:
             self._depth_stats = DepthStats(self.depth)
@@ -212,7 +246,7 @@ class DFlashDrafter:
             stats, depth, context=context, exit_margin=margin
         )
 
-    def _commit_proposals(self, state, tokens, accept_lps) -> None:
+    def _commit_proposals(self, state, tokens, accept_lps, *, conf=None) -> None:
         """Hand the row its drafts and their draft distributions."""
         if isinstance(tokens, list):
             # DSpark keeps one lazy token per position; only the prefix the
@@ -228,6 +262,79 @@ class DFlashDrafter:
         state.draft_lps = []
         state.draft_accept_lps = accept_lps
         state.block_drafts = state.drafts
+        state.draft_confs = conf
+        if conf is not None and self.min_conf > 0.0 and not getattr(state, "chain", False):
+            self.clip_by_confidence(state, min_drafts=0)
+
+    def clip_by_confidence(self, state, *, min_drafts: int = 0) -> int:
+        """Truncate ``state.drafts`` to the prefix above ``self.min_conf``."""
+        confs = getattr(state, "draft_confs", None)
+        drafts = getattr(state, "drafts", None)
+        if self.min_conf <= 0.0 or confs is None or getattr(state, "copy_drafts", False):
+            return int(drafts.shape[0]) if drafts is not None else 0
+        state.draft_confs = None
+        vals = confs.reshape(-1).tolist()
+        keep = confidence_prefix_length(
+            vals,
+            min_conf=self.min_conf,
+            mode=self.conf_mode,
+            min_drafts=min_drafts,
+        )
+        if drafts is not None and keep < int(drafts.shape[0]):
+            if hasattr(state, "draft_lps") and hasattr(state, "draft_accept_lps"):
+                bg._clip_block_drafts(state, keep)
+            else:
+                state.drafts = drafts[:keep]
+                q = getattr(state, "draft_accept_lps", None)
+                if isinstance(q, bg.SparseDraftQ):
+                    state.draft_accept_lps = bg.SparseDraftQ(
+                        q.ids[:keep], q.logq[:keep], q.vocab
+                    )
+                elif q:
+                    state.draft_accept_lps = list(q)[:keep]
+        return keep
+
+    def try_suffix_lookup(
+        self,
+        gen_batch,
+        state,
+        committed_ids: Sequence[int],
+        accepted_prev: int | None = None,
+        drafted_prev: int | None = None,
+    ) -> list[int]:
+        """Observe completed cycle and propose adaptive-gated suffix lookup tokens."""
+        if (
+            self.suffix_lookup is None
+            or gen_batch is None
+            or not getattr(gen_batch, "tokens", None)
+        ):
+            return []
+        history = gen_batch.tokens[0]
+        room = None
+        if hasattr(gen_batch, "max_tokens") and hasattr(gen_batch, "_num_tokens"):
+            room = (
+                int(gen_batch.max_tokens[0])
+                - int(gen_batch._num_tokens[0])
+                - len(committed_ids)
+                - 1
+            )
+        cap = bg._max_verify_rows(getattr(gen_batch, "model", None))
+        if cap is not None:
+            max_allowed = max(1, cap - 1)
+            room = max_allowed if room is None else min(room, max_allowed)
+        dflash_d = self._proposal_count(state)
+        untimed = bool(getattr(state, "copy_untimed", False))
+        return self.suffix_lookup.propose_for_row(
+            state.uid,
+            state,
+            history,
+            committed_ids,
+            dflash_drafts=dflash_d,
+            accepted_prev=accepted_prev,
+            drafted_prev=drafted_prev,
+            max_room=room,
+            untimed=untimed,
+        )
 
     def _row(self, uid: Any) -> _RowContext:
         row = self._rows.get(uid)
@@ -474,6 +581,8 @@ class DFlashDrafter:
     def release(self, uids: Iterable[Any]) -> None:
         self._predraft = None
         uids = list(uids)
+        if self.suffix_lookup is not None:
+            self.suffix_lookup.release(uids)
         forget = getattr(getattr(self.model, "markov_head", None), "forget", None)
         if forget is not None:
             # Recurrent Markov heads keep per-row state between blocks.
@@ -501,6 +610,8 @@ class DFlashDrafter:
         self._request_uids.clear()
         self._uid_requests.clear()
         self._released.clear()
+        if self.suffix_lookup is not None:
+            self.suffix_lookup.clear()
 
     def clear(self) -> None:
         self.reset_rows()
@@ -536,6 +647,42 @@ class DFlashDrafter:
         """
         rows = []
         for gen_batch, state, captured, committed, _prev_buf in jobs:
+            already_checked = bool(getattr(state, "_suffix_lookup_handled", False))
+            if already_checked:
+                state._suffix_lookup_handled = False
+            elif (
+                self.suffix_lookup is not None
+                and gen_batch is not None
+                and getattr(gen_batch, "tokens", None)
+            ):
+                committed_ids = [int(t) for t in committed.reshape(-1).tolist()]
+                queue = getattr(state, "queue", None)
+                if queue and len(queue) > len(committed_ids):
+                    extra = [
+                        int(tok) for tok, _, _ in list(queue)[: -len(committed_ids)]
+                    ]
+                    self.suffix_lookup.seed_history(
+                        state.uid,
+                        list(gen_batch.tokens[0]) + extra,
+                        committed_ids,
+                    )
+                else:
+                    copied = self.try_suffix_lookup(gen_batch, state, committed_ids)
+                    if copied:
+                        self.seed(state.uid, captured)
+                        state.drafts = mx.array(copied, dtype=mx.uint32)
+                        state.draft_lps = []
+                        is_greedy = bg._is_greedy(gen_batch)
+                        vocab = int(getattr(self.model.config, "vocab_size", 0) or 0)
+                        state.draft_accept_lps = (
+                            []
+                            if is_greedy or vocab <= 0
+                            else bg._copy_draft_q(copied, vocab)
+                        )
+                        state.block_drafts = state.drafts
+                        state.draft_confs = None
+                        state.copy_drafts = True
+                        continue
             row = self._row(state.uid)
             if captured:
                 self._queue(row, _concat_captured(captured))
@@ -554,17 +701,26 @@ class DFlashDrafter:
             if gen_batch is not None and not bg._is_greedy(gen_batch):
                 sampler = bg._resolve_draft_sampler(gen_batch, state)
             rows.append((state, row, context, anchor, sampler))
+        if not rows:
+            return
         # The drafter's projections see rows x block inputs like a verify
         # forward, so the same small-M kernels apply.
+        confs: list[Any] | None = [] if self.min_conf > 0.0 else None
         started = time.perf_counter()
         set_verify_qmm_armed(True)
         try:
-            proposals = self._draft_batched(rows)
+            proposals = self._draft_batched(rows, out_confs=confs)
         finally:
             set_verify_qmm_armed(False)
-        for (state, *_), (tokens, accept_lps) in zip(rows, proposals):
-            self._commit_proposals(state, tokens, accept_lps)
-            mx.async_eval(state.drafts)
+        for index, ((state, *_), (tokens, accept_lps)) in enumerate(
+            zip(rows, proposals)
+        ):
+            conf = confs[index] if confs is not None else None
+            self._commit_proposals(state, tokens, accept_lps, conf=conf)
+            if conf is not None and getattr(state, "chain", False):
+                mx.async_eval(state.drafts, conf)
+            else:
+                mx.async_eval(state.drafts)
         # Dispatch time shared across the rows; the GPU work overlaps the
         # next verify like the MTP head's async draft.
         share = (time.perf_counter() - started) * 1000 / max(1, len(rows))
@@ -572,6 +728,13 @@ class DFlashDrafter:
             stats = getattr(state, "stats", None)
             if stats is not None:
                 stats.mtp_head_ms += share
+            if self.suffix_lookup is not None:
+                self.suffix_lookup.note_dflash_cycle(
+                    state.uid,
+                    state,
+                    int(state.drafts.shape[0]),
+                    draft_ms=share,
+                )
 
     def predraft(self, gen_batch, state, captured, count, anchor) -> bool:
         """Queue the next block before the host reads this cycle's acceptance.
@@ -620,21 +783,28 @@ class DFlashDrafter:
             )
             counts.append(count.reshape(1) + unfed)
             unfed_list.append(unfed)
+        confs: list[Any] | None = [] if self.min_conf > 0.0 else None
         set_verify_qmm_armed(True)
         try:
             proposals = self._draft_batched(
-                draft_rows, counts=counts, commit=False
+                draft_rows, counts=counts, commit=False, out_confs=confs
             )
         finally:
             set_verify_qmm_armed(False)
         self._predraft.unfed = unfed_list
+        if confs is not None:
+            self._predraft.confs = confs
         to_eval = []
-        for (state, *_), (tokens, accept_lps) in zip(draft_rows, proposals):
+        for index, ((state, *_), (tokens, accept_lps)) in enumerate(
+            zip(draft_rows, proposals)
+        ):
             if isinstance(tokens, list):
                 n = self._proposal_count(state)
                 tokens, accept_lps = tokens[:n], accept_lps[:n]
             to_eval.append(tokens)
             to_eval.extend(selection.q_arrays(accept_lps))
+            if confs is not None and confs[index] is not None:
+                to_eval.append(confs[index])
         mx.async_eval(*to_eval)
         return True
 
@@ -660,7 +830,12 @@ class DFlashDrafter:
                 row, pre.contexts[idx][:, : pre.unfed[idx] + int(count)]
             )
             tokens, accept_lps = pre.proposals[idx]
-            self._commit_proposals(state, tokens, accept_lps)
+            conf = pre.confs[idx] if idx < len(pre.confs) else None
+            self._commit_proposals(state, tokens, accept_lps, conf=conf)
+            if self.suffix_lookup is not None:
+                self.suffix_lookup.note_dflash_cycle(
+                    state.uid, state, int(state.drafts.shape[0])
+                )
 
     def discard_predraft(self) -> None:
         self._predraft = None
@@ -732,7 +907,9 @@ class DFlashDrafter:
         self._cohort = _Cohort(uids=uids, keys=keys, values=values, pos=pos)
         return self._cohort
 
-    def _draft_batched(self, rows: Sequence[tuple], counts=None, commit=True):
+    def _draft_batched(
+        self, rows: Sequence[tuple], counts=None, commit=True, out_confs=None
+    ):
         """One draft forward for every row; mirrors DFlashAttention rowwise math.
 
         ``counts`` optionally gives each row's committed context rows as a lazy
@@ -1001,6 +1178,7 @@ class DFlashDrafter:
             logits = model._logits(draft_hidden)
         samplers = [sampler for *_, sampler in rows]
         selector = getattr(model, "candidate_selector", None)
+        want_conf = out_confs is not None
         if markov is not None:
             prepare = getattr(markov, "prepare_block", None)
             if prepare is not None:
@@ -1015,6 +1193,26 @@ class DFlashDrafter:
                     held = [1] * batch
                 prepare(draft_hidden, newest, held, uids)
             proposals = selection.select_markov(markov, logits, anchors, samplers)
+            if want_conf:
+                out_confs.extend([None] * batch)
+        elif want_conf and all(sampler is None for sampler in samplers):
+            if selector is not None:
+                with_conf = selection.select_greedy_with_conf(
+                    selector,
+                    draft_hidden,
+                    logits,
+                    anchors,
+                    post_softcap=self.post_softcap,
+                    valid_vocab_size=self.valid_vocab_size,
+                )
+                proposals = [(t, lps) for t, lps, _ in with_conf]
+                out_confs.extend(conf for _, _, conf in with_conf)
+            else:
+                tokens, confs = selection.greedy_proposals_with_conf(
+                    logits, valid_vocab_size=self.valid_vocab_size
+                )
+                proposals = [(tokens[i : i + 1], []) for i in range(batch)]
+                out_confs.extend(confs[i : i + 1] for i in range(batch))
         elif selector is not None and selection.fused_select_eligible(
             selector, draft_hidden
         ):
@@ -1027,6 +1225,28 @@ class DFlashDrafter:
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
             )
+            if want_conf:
+                greedy_confs = (
+                    [
+                        conf
+                        for _, _, conf in selection.select_greedy_with_conf(
+                            selector,
+                            draft_hidden,
+                            logits,
+                            anchors,
+                            post_softcap=self.post_softcap,
+                            valid_vocab_size=self.valid_vocab_size,
+                        )
+                    ]
+                    if any(s is None for s in samplers)
+                    else None
+                )
+                for idx, (toks, lps) in enumerate(proposals):
+                    out_confs.append(
+                        greedy_confs[idx]
+                        if samplers[idx] is None and greedy_confs is not None
+                        else extract_draft_confidences(toks, lps)
+                    )
         elif all(sampler is None for sampler in samplers):
             if selector is not None:
                 search_logits = (
@@ -1050,8 +1270,40 @@ class DFlashDrafter:
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
             )
+            if want_conf:
+                greedy_confs = (
+                    [
+                        conf
+                        for _, _, conf in selection.select_greedy_with_conf(
+                            selector,
+                            draft_hidden,
+                            logits,
+                            anchors,
+                            post_softcap=self.post_softcap,
+                            valid_vocab_size=self.valid_vocab_size,
+                        )
+                    ]
+                    if any(s is None for s in samplers)
+                    else None
+                )
+                for idx, (toks, lps) in enumerate(proposals):
+                    out_confs.append(
+                        greedy_confs[idx]
+                        if samplers[idx] is None and greedy_confs is not None
+                        else extract_draft_confidences(toks, lps)
+                    )
         else:
             proposals = selection.sample_positions(logits, samplers)
+            if want_conf:
+                _, gconfs = selection.greedy_proposals_with_conf(
+                    logits, valid_vocab_size=self.valid_vocab_size
+                )
+                for idx, (toks, lps) in enumerate(proposals):
+                    out_confs.append(
+                        gconfs[idx : idx + 1]
+                        if samplers[idx] is None
+                        else extract_draft_confidences(toks, lps)
+                    )
         if not commit:
             self._predraft = _Predraft(
                 uids=tuple(uids),

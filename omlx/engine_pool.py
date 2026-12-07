@@ -1507,6 +1507,9 @@ class EnginePool:
             add("dflash_draft_window_size", data.get("dflash_draft_window_size"))
             add("dflash_block_size", data.get("dflash_block_size"))
             add("dflash_verify_mode", data.get("dflash_verify_mode"))
+            add("dflash_min_conf", data.get("dflash_min_conf"))
+            add("dflash_conf_mode", data.get("dflash_conf_mode"))
+            add("dflash_suffix_lookup", data.get("dflash_suffix_lookup"))
 
         vlm_mtp_active = bool(data.get("vlm_mtp_enabled", False)) and has_value(
             "vlm_mtp_draft_model"
@@ -4720,6 +4723,11 @@ class EnginePool:
                         verify_mode=getattr(model_settings, "dflash_verify_mode", None),
                         window_size=getattr(
                             model_settings, "dflash_draft_window_size", None
+                        ),
+                        min_conf=getattr(model_settings, "dflash_min_conf", None),
+                        conf_mode=getattr(model_settings, "dflash_conf_mode", None),
+                        suffix_lookup=getattr(
+                            model_settings, "dflash_suffix_lookup", None
                         ),
                     )
 

@@ -910,6 +910,7 @@ class _MtpState:
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
     block_drafts: Optional[Any] = None
+    draft_confs: Optional[Any] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
     # from verify-forward hidden rows so the head sees a dense, committed-only
@@ -3909,11 +3910,12 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         for state in states:
             state.controller = None
             state.depth = requested
-    if _drafter_for(gen_batch.model) is not None or _shared_verify_width(gen_batch.model):
+    drafter = _drafter_for(gen_batch.model)
+    if drafter is not None or _shared_verify_width(gen_batch.model):
         # Clip before grouping so rows that share a window verify together. A shared
         # verify host also drops drafts made deeper than the policy's (capped) depth.
         for state in states:
-            if state.chain:
+            if state.chain and not state.copy_drafts:
                 _clip_block_drafts(
                     state,
                     (
@@ -3922,6 +3924,10 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
                         else state.depth
                     ),
                 )
+                if drafter is not None and hasattr(drafter, "clip_by_confidence"):
+                    drafter.clip_by_confidence(
+                        state, min_drafts=1 if len(states) > 1 else 0
+                    )
     _clip_to_shared_window(states)
     sync = _cluster_mtp(gen_batch.model)
     started = time.perf_counter()
@@ -4824,14 +4830,16 @@ def _run_verify_cycle_chain(
     if (
         drafter is not None
         and verify_result is None
-        and not (state.copy_drafts and int(state.drafts.shape[0]) > drafter.depth)
+        and not state.copy_drafts
     ):
         # A shared verify was already built from the drafts it was given. A
-        # copy longer than the block is not the drafter's block to clip.
+        # lookup copy is not the drafter's block to clip.
         _clip_block_drafts(
             state,
             state.controller.cur if state.controller is not None else state.depth,
         )
+        if hasattr(drafter, "clip_by_confidence"):
+            drafter.clip_by_confidence(state, min_drafts=0)
     # Adaptive depth: the chain may have drafted fewer than state.depth
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
@@ -5114,7 +5122,8 @@ def _run_verify_cycle_chain(
         state.stats.copy_cycles += 1
         state.stats.copy_drafted += k
         state.stats.copy_accepted += m
-        state.context_copy.observe(m, k)
+        if state.context_copy is not None:
+            state.context_copy.observe(m, k)
     else:
         # A batch policy can lower state.depth below the drafts a row holds.
         depth = max(state.depth, k)
@@ -5157,13 +5166,21 @@ def _run_verify_cycle_chain(
         copied = []
         if (
             drafter is not None
+            and getattr(drafter, "suffix_lookup", None) is not None
+        ):
+            copied = drafter.try_suffix_lookup(
+                gen_batch, state, committed_ids, accepted_prev=m, drafted_prev=k
+            )
+            state._suffix_lookup_handled = True
+        elif (
+            drafter is not None
             and draft_jobs is None
             and getattr(drafter, "context_copy", False)
         ):
             copied = _context_copy_drafts(
                 gen_batch, state, committed_ids, block=drafter.depth
             )
-        if drafter is not None and predrafted and m == m_gpu:
+        if drafter is not None and predrafted and m == m_gpu and not copied:
             drafter.adopt_predraft(state, m + 1)
         elif drafter is not None:
             if predrafted:
@@ -5198,6 +5215,8 @@ def _run_verify_cycle_chain(
             state.draft_accept_lps = (
                 [] if is_greedy else _copy_draft_q(copied, combined_lp.shape[-1])
             )
+            state.block_drafts = state.drafts
+            state.draft_confs = None
             state.copy_drafts = True
         state.next_main = next_main
         state.stats.mtp_head_ms += (time.perf_counter() - t0) * 1000
@@ -5322,6 +5341,7 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
 
     # The drafts below replace any copied window.
     state.copy_drafts = False
+    state.draft_confs = None
     t0 = time.perf_counter()
     sync = _cluster_mtp(gen_batch.model)
     if drafter is not None:

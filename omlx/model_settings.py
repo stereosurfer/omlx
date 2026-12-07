@@ -458,6 +458,15 @@ class ModelSettings:
             Lightning MTP depth controllers pick from measured cost and
             acceptance; "dflash" and "off" verify the whole block. A stored
             "ddtree" from older versions loads as "adaptive".
+        dflash_min_conf: Optional per-step draft confidence threshold in
+            (0, 1] for early truncation before target verification (None = off;
+            fallback env ``OMLX_DFLASH_MIN_CONF``).
+        dflash_conf_mode: Confidence truncation rule: "per_step" (stop at first
+            draft below ``dflash_min_conf``) or "cumulative" (stop when running
+            product falls below ``dflash_min_conf``). None = "per_step".
+        dflash_suffix_lookup: Enable adaptive cost-gated prompt lookup / suffix
+            drafter alongside DFlash (None = off; fallback env
+            ``OMLX_DFLASH_SUFFIX_LOOKUP``).
         mtp_enabled: Enable native multi-token prediction (mlx-lm PR 990 / PR 15 monkey-patch).
             When True, BatchGenerator uses MTP draft+verify for singleton decode and
             for multi-row decode batches whose cache positions are aligned. Unaligned
@@ -610,6 +619,9 @@ class ModelSettings:
     dflash_draft_window_size: Optional[int] = None
     dflash_block_size: Optional[int] = None
     dflash_verify_mode: Optional[str] = None  # "adaptive" | "dflash" | "off"
+    dflash_min_conf: Optional[float] = None
+    dflash_conf_mode: Optional[str] = None  # "per_step" | "cumulative"
+    dflash_suffix_lookup: Optional[bool] = None
 
     # Lightning MTP uses the embedded head for single and concurrent requests.
     # Equal-depth rows share target verification when supported by the backbone;
@@ -688,6 +700,19 @@ class ModelSettings:
         # The ddtree verify mode was removed; stored settings run as adaptive.
         if self.dflash_verify_mode == "ddtree":
             self.dflash_verify_mode = "adaptive"
+        if self.dflash_min_conf is not None:
+            if (
+                isinstance(self.dflash_min_conf, bool)
+                or not isinstance(self.dflash_min_conf, (int, float))
+                or not 0.0 <= float(self.dflash_min_conf) <= 1.0
+            ):
+                raise ValueError("dflash_min_conf must be a float in [0.0, 1.0]")
+            self.dflash_min_conf = float(self.dflash_min_conf)
+        if self.dflash_conf_mode is not None and self.dflash_conf_mode not in (
+            "per_step",
+            "cumulative",
+        ):
+            raise ValueError("dflash_conf_mode must be 'per_step' or 'cumulative'")
         if a8_prefill_on(self) and self.a8_prefill_min_tokens < 1:
             raise ValueError("a8_prefill_min_tokens must be at least 1")
         # Both accelerate the same Qwen3.5 prefill projections by wrapping

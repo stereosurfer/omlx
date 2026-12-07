@@ -19,6 +19,21 @@ def greedy_proposals(logits: mx.array) -> mx.array:
     return mx.argmax(logits, axis=-1)
 
 
+def greedy_proposals_with_conf(
+    logits: mx.array, *, valid_vocab_size: int | None = None
+) -> tuple[mx.array, mx.array]:
+    """Greedy proposals with per-position softmax confidence ``(tokens, confs)``."""
+    search_logits = (
+        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+    )
+    tokens = mx.argmax(search_logits, axis=-1)
+    logits_f32 = search_logits.astype(mx.float32)
+    max_l = mx.max(logits_f32, axis=-1)
+    lse = mx.logsumexp(logits_f32, axis=-1)
+    confs = mx.exp(max_l - lse)
+    return tokens, confs
+
+
 def sample_positions(logits: mx.array, samplers: list) -> list[tuple]:
     """Independent per-position proposals (DFlash v1) with their q rows."""
     out = []
@@ -256,5 +271,80 @@ def select_sampled(
         accept[index] = [q[position] for position in range(length)]
     return [
         (mx.concatenate(tokens[index])[None].astype(mx.int32), accept[index])
+        for index in range(batch)
+    ]
+
+
+def select_greedy_with_conf(
+    selector,
+    hidden: mx.array,
+    logits: mx.array,
+    anchors: mx.array,
+    *,
+    post_softcap: float | None = None,
+    valid_vocab_size: int | None = None,
+) -> list[tuple[mx.array, list, mx.array]]:
+    """Greedy DFlash2 selection with exact full-vocab confidence per position.
+
+    Produces the same greedy tokens as ``CandidateSelector.select`` while also
+    computing the chosen token's softmax probability (top-k post-edge scores
+    normalized against the full vocabulary tail, matching Strata's
+    ``df2_select_chain``).
+    """
+    batch, length, _ = logits.shape
+    if length == 0:
+        return [
+            (
+                mx.zeros((1, 0), dtype=mx.int32),
+                [],
+                mx.zeros((1, 0), dtype=mx.float32),
+            )
+            for _ in range(batch)
+        ]
+    search_logits = (
+        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+    )
+    candidates = top_k_indices(search_logits, selector.top_k)
+    unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    search_f32 = search_logits.astype(mx.float32)
+    unary_tail = unary.astype(mx.float32)
+    if post_softcap:
+        search_f32 = post_softcap * mx.tanh(search_f32 / post_softcap)
+        unary_tail = post_softcap * mx.tanh(unary_tail / post_softcap)
+    lse_all = mx.logsumexp(search_f32, axis=-1)  # (batch, length)
+    projected = selector.hidden_projection(hidden)
+    predecessor = anchors.reshape(-1)
+    tokens = []
+    confs = []
+    for position in range(length):
+        edges = mx.sum(
+            selector.predecessor_codebook(predecessor)[:, None]
+            * projected[:, position, None]
+            * selector.successor_codebook(candidates[:, position]),
+            axis=-1,
+        )
+        scores = unary[:, position] + edges
+        if post_softcap:
+            scores = post_softcap * mx.tanh(scores / post_softcap)
+        pick = mx.argmax(scores, axis=-1, keepdims=True)
+        predecessor = mx.take_along_axis(
+            candidates[:, position], pick, axis=-1
+        )[:, 0].astype(mx.int32)
+        scores_f32 = scores.astype(mx.float32)
+        top_score = mx.take_along_axis(scores_f32, pick, axis=-1).squeeze(-1)
+        m_ref = mx.maximum(mx.max(scores_f32, axis=-1), lse_all[:, position])
+        z_cand = mx.sum(mx.exp(scores_f32 - m_ref[:, None]), axis=-1)
+        tail_mass = mx.maximum(
+            mx.exp(lse_all[:, position] - m_ref)
+            - mx.sum(mx.exp(unary_tail[:, position] - m_ref[:, None]), axis=-1),
+            0.0,
+        )
+        conf = mx.exp(top_score - m_ref) / mx.maximum(z_cand + tail_mass, 1e-12)
+        tokens.append(predecessor)
+        confs.append(conf)
+    tok_mat = mx.stack(tokens, axis=1).astype(mx.int32)
+    conf_mat = mx.stack(confs, axis=1)
+    return [
+        (tok_mat[index : index + 1], [], conf_mat[index : index + 1])
         for index in range(batch)
     ]

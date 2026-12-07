@@ -4,10 +4,16 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections import deque
+from collections.abc import Sequence
+
+import mlx.core as mx
 
 from ...patches.mlx_lm_mtp import batch_generator as bg
+
+VALID_CONF_MODES = ("per_step", "cumulative")
 
 
 class AcceptanceRates:
@@ -347,3 +353,105 @@ class DraftDepthController:
             and self.exit_streak >= self.EXIT_STREAK
             and self._streak_spec >= self.EXIT_CONFIRM
         )
+
+
+def resolve_min_conf(explicit: float | None = None) -> float:
+    """Resolve per-step draft confidence threshold (0.0 disables truncation)."""
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, (int, float)):
+            raise ValueError(f"dflash_min_conf must be a float in [0, 1], got {explicit!r}")
+        value = float(explicit)
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f"dflash_min_conf must be in [0, 1], got {value!r}")
+        return value
+    raw = os.environ.get("OMLX_DFLASH_MIN_CONF", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    return value if 0.0 < value <= 1.0 else 0.0
+
+
+def resolve_conf_mode(explicit: str | None = None) -> str:
+    """Resolve confidence truncation mode: ``per_step`` or ``cumulative``."""
+    if explicit is not None:
+        if explicit not in VALID_CONF_MODES:
+            raise ValueError(
+                f"dflash_conf_mode must be one of {VALID_CONF_MODES}, got {explicit!r}"
+            )
+        return explicit
+    raw = os.environ.get("OMLX_DFLASH_CONF_MODE", "").strip().lower()
+    if raw in VALID_CONF_MODES:
+        return raw
+    return "per_step"
+
+
+def confidence_prefix_length(
+    confidences: Sequence[float] | mx.array,
+    *,
+    min_conf: float,
+    mode: str = "per_step",
+    min_drafts: int = 0,
+) -> int:
+    """Return the longest draft prefix meeting the confidence floor.
+
+    ``per_step`` mirrors Strata's ``--spec-min-p`` (stop at the first draft
+    whose probability falls below ``min_conf``). ``cumulative`` mirrors
+    Strata's ``--draft-conf`` (stop when the running product of draft
+    probabilities falls below ``min_conf``).
+    """
+    if mode not in VALID_CONF_MODES:
+        raise ValueError(f"unknown confidence mode {mode!r}")
+    vals = (
+        confidences.reshape(-1).tolist()
+        if isinstance(confidences, mx.array)
+        else list(confidences)
+    )
+    total = len(vals)
+    if total == 0 or min_conf <= 0.0:
+        return total
+    floor = max(0, min(int(min_drafts), total))
+    keep = 0
+    if mode == "cumulative":
+        chain = 1.0
+        for p in vals:
+            prob = float(p)
+            if not math.isfinite(prob):
+                prob = 0.0
+            prob = max(0.0, min(1.0, prob))
+            chain *= prob
+            if chain < min_conf:
+                break
+            keep += 1
+    else:
+        for p in vals:
+            prob = float(p)
+            if not math.isfinite(prob) or prob < min_conf:
+                break
+            keep += 1
+    return max(floor, keep)
+
+
+def extract_draft_confidences(tokens: mx.array, accept_lps) -> mx.array | None:
+    """Extract per-position proposal probabilities from sampled draft log-q."""
+    if not accept_lps:
+        return None
+    tokens_1d = tokens.reshape(-1).astype(mx.int32)
+    n = int(tokens_1d.shape[0])
+    if n == 0:
+        return mx.zeros((0,), dtype=mx.float32)
+    if isinstance(accept_lps, bg.SparseDraftQ):
+        ids = accept_lps.ids[:n]
+        logq = accept_lps.logq[:n]
+        hit = ids == tokens_1d[:, None]
+        chosen_lq = mx.where(
+            mx.any(hit, axis=-1),
+            mx.sum(mx.where(hit, logq, 0.0), axis=-1),
+            -float("inf"),
+        )
+        return mx.exp(chosen_lq.astype(mx.float32))
+    q_rows = mx.stack(list(accept_lps)[:n])
+    chosen_lq = mx.take_along_axis(q_rows, tokens_1d[:, None], axis=-1).squeeze(-1)
+    return mx.exp(chosen_lq.astype(mx.float32))
