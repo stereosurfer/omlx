@@ -651,6 +651,13 @@ class ModelSettings:
     loop_cd_ref: Optional[str] = None
     loop_passes: Optional[int] = None
     loop_non_thinking_passes: Optional[int] = None
+    # Opt-in thinking convergence controls (default OFF)
+    thinking_soft_close: bool = False
+    thinking_soft_prompt: Optional[str] = None
+    thinking_soft_grace_tokens: Optional[int] = None
+    thinking_loop_ngram_size: int = 0
+    thinking_loop_max_repeats: int = 3
+    thinking_presence_penalty: float = 0.0
 
     # Model management flags
     is_pinned: bool = False
@@ -770,6 +777,33 @@ class ModelSettings:
             if val is not None:
                 if isinstance(val, bool) or not isinstance(val, int) or not (1 <= val <= 16):
                     raise ValueError(f"{attr} must be an integer in [1, 16]")
+        if self.thinking_soft_grace_tokens is not None:
+            if (
+                isinstance(self.thinking_soft_grace_tokens, bool)
+                or not isinstance(self.thinking_soft_grace_tokens, int)
+                or self.thinking_soft_grace_tokens < 1
+            ):
+                raise ValueError("thinking_soft_grace_tokens must be an integer >= 1")
+        if (
+            isinstance(self.thinking_loop_ngram_size, bool)
+            or not isinstance(self.thinking_loop_ngram_size, int)
+            or self.thinking_loop_ngram_size < 0
+        ):
+            raise ValueError("thinking_loop_ngram_size must be an integer >= 0")
+        if (
+            isinstance(self.thinking_loop_max_repeats, bool)
+            or not isinstance(self.thinking_loop_max_repeats, int)
+            or self.thinking_loop_max_repeats < 2
+        ):
+            raise ValueError("thinking_loop_max_repeats must be an integer >= 2")
+        if (
+            isinstance(self.thinking_presence_penalty, bool)
+            or not isinstance(self.thinking_presence_penalty, (int, float))
+            or not math.isfinite(float(self.thinking_presence_penalty))
+            or not (0.0 <= float(self.thinking_presence_penalty) <= 2.0)
+        ):
+            raise ValueError("thinking_presence_penalty must be a finite number in [0.0, 2.0]")
+        self.thinking_presence_penalty = float(self.thinking_presence_penalty)
 
     def to_dict(self) -> dict:
         """Convert to dictionary, excluding None values.

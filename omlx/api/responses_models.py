@@ -128,6 +128,13 @@ class ResponsesRequest(BaseModel):
     chat_template_kwargs: Optional[Dict[str, Any]] = None
     # Per-request recurrent loop depth override for looped checkpoints (None = model default)
     loop_passes: Optional[int] = Field(default=None, ge=1, le=16)
+    # Opt-in thinking convergence controls (None = use ModelSettings default)
+    thinking_soft_close: Optional[bool] = None
+    thinking_soft_prompt: Optional[str] = None
+    thinking_soft_grace_tokens: Optional[int] = Field(default=None, ge=1)
+    thinking_loop_ngram_size: Optional[int] = Field(default=None, ge=0)
+    thinking_loop_max_repeats: Optional[int] = Field(default=None, ge=2)
+    thinking_presence_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
 
     model_config = {"extra": "allow"}
 

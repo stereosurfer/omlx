@@ -385,6 +385,13 @@ class ChatCompletionRequest(BaseModel):
     thinking_budget: Optional[int] = Field(default=None, ge=0)
     # Per-request recurrent loop depth override for looped checkpoints (None = model default)
     loop_passes: Optional[int] = Field(default=None, ge=1, le=16)
+    # Opt-in thinking convergence controls (None = use ModelSettings default)
+    thinking_soft_close: Optional[bool] = None
+    thinking_soft_prompt: Optional[str] = None
+    thinking_soft_grace_tokens: Optional[int] = Field(default=None, ge=1)
+    thinking_loop_ngram_size: Optional[int] = Field(default=None, ge=0)
+    thinking_loop_max_repeats: Optional[int] = Field(default=None, ge=2)
+    thinking_presence_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     # System-wide GPU power cap in watts while this request runs. The lower of
     # this and the model setting applies.
     gpu_power_limit_w: Optional[int] = Field(default=None, ge=2, le=1000)
@@ -561,6 +568,13 @@ class CompletionRequest(BaseModel):
     thinking_budget: Optional[int] = Field(default=None, ge=0)
     # Per-request recurrent loop depth override for looped checkpoints (None = model default)
     loop_passes: Optional[int] = Field(default=None, ge=1, le=16)
+    # Opt-in thinking convergence controls (None = use ModelSettings default)
+    thinking_soft_close: Optional[bool] = None
+    thinking_soft_prompt: Optional[str] = None
+    thinking_soft_grace_tokens: Optional[int] = Field(default=None, ge=1)
+    thinking_loop_ngram_size: Optional[int] = Field(default=None, ge=0)
+    thinking_loop_max_repeats: Optional[int] = Field(default=None, ge=2)
+    thinking_presence_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     gpu_power_limit_w: Optional[int] = Field(default=None, ge=2, le=1000)
     logprobs: Optional[int] = None
     echo: Optional[bool] = None

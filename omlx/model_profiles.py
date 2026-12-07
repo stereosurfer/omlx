@@ -95,6 +95,12 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "loop_cd_ref",
     "loop_passes",
     "loop_non_thinking_passes",
+    "thinking_soft_close",
+    "thinking_soft_prompt",
+    "thinking_soft_grace_tokens",
+    "thinking_loop_ngram_size",
+    "thinking_loop_max_repeats",
+    "thinking_presence_penalty",
 )
 
 # Excluded — never stored in a profile or template.

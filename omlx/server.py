@@ -2131,6 +2131,41 @@ def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     return None
 
 
+def _thinking_control_kwargs(request, model_id: str | None) -> dict:
+    """Resolve opt-in thinking controls: request override > ModelSettings > default OFF."""
+    ms = get_model_settings_for_request(model_id)
+
+    def _pick(name: str, default):
+        req_val = getattr(request, name, None)
+        if req_val is not None:
+            return req_val
+        if ms is not None:
+            ms_val = getattr(ms, name, default)
+            if ms_val is not None:
+                return ms_val
+        return default
+
+    out: dict = {}
+    if bool(_pick("thinking_soft_close", False)):
+        out["thinking_soft_close"] = True
+    soft_prompt = _pick("thinking_soft_prompt", None)
+    if soft_prompt is not None:
+        out["thinking_soft_prompt"] = soft_prompt
+    soft_grace = _pick("thinking_soft_grace_tokens", None)
+    if soft_grace is not None:
+        out["thinking_soft_grace_tokens"] = int(soft_grace)
+    loop_ngram = int(_pick("thinking_loop_ngram_size", 0) or 0)
+    if loop_ngram > 0:
+        out["thinking_loop_ngram_size"] = loop_ngram
+    loop_repeats = int(_pick("thinking_loop_max_repeats", 3) or 3)
+    if loop_repeats != 3:
+        out["thinking_loop_max_repeats"] = loop_repeats
+    think_presence = float(_pick("thinking_presence_penalty", 0.0) or 0.0)
+    if think_presence > 0.0:
+        out["thinking_presence_penalty"] = think_presence
+    return out
+
+
 def _loop_passes_kwargs(
     request,
     model_id: str | None,
@@ -4882,6 +4917,7 @@ async def create_completion(
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
             gen_kwargs.update(_loop_passes_kwargs(request, request.model))
+            gen_kwargs.update(_thinking_control_kwargs(request, request.model))
             # A list prompt runs one engine request per prompt, so no single id.
             if len(prompts) == 1:
                 gen_kwargs["_request_id"] = inference_request_id
@@ -5416,6 +5452,7 @@ async def create_chat_completion(
                 request, request.model, chat_template_kwargs=merged_ct_kwargs
             )
         )
+        chat_kwargs.update(_thinking_control_kwargs(request, request.model))
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
@@ -6356,6 +6393,7 @@ async def stream_completion(
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
     gen_kwargs.update(_loop_passes_kwargs(request, request.model))
+    gen_kwargs.update(_thinking_control_kwargs(request, request.model))
     if inference_request_id is not None:
         gen_kwargs["_request_id"] = inference_request_id
     progress_request_id = None
@@ -8466,6 +8504,7 @@ async def create_anthropic_message(
                 force_non_thinking=classifier_req,
             )
         )
+        chat_kwargs.update(_thinking_control_kwargs(request, request.model))
 
         if internal_tools:
             chat_kwargs["tools"] = internal_tools
@@ -9308,6 +9347,7 @@ async def create_response(
                 request, request.model, chat_template_kwargs=merged_ct_kwargs
             )
         )
+        chat_kwargs.update(_thinking_control_kwargs(request, request.model))
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
