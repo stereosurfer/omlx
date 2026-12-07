@@ -9196,9 +9196,14 @@ class Scheduler:
             getattr(sampling_params.compiled_grammar, "_omlx_has_thinking_phase", False)
             is True
         )
+        needs_budget_proc = (
+            sampling_params.thinking_budget is not None
+            or sampling_params.thinking_loop_ngram_size > 0
+        )
+        needs_think_presence = sampling_params.thinking_presence_penalty > 0.0
         if (
             grammar_allows_thinking
-            and sampling_params.thinking_budget is not None
+            and (needs_budget_proc or needs_think_presence)
             and request is not None
             and (
                 getattr(request, "needs_think_prefix", False)
@@ -9211,7 +9216,11 @@ class Scheduler:
             else:
                 think_end_ids = self._resolve_think_end_token_ids()
             if think_end_ids:
-                from .api.thinking import ThinkingBudgetProcessor
+                from .api.thinking import (
+                    ThinkingBudgetProcessor,
+                    ThinkingPresencePenaltyProcessor,
+                    leading_thinking_only,
+                )
 
                 think_start_id = self._get_think_token_id("think_start_id")
                 # An optional reasoning phase is opened by the model with the
@@ -9233,24 +9242,58 @@ class Scheduler:
                     )
                     if start_ids and len(start_ids) == 1:
                         think_start_id = start_ids[0]
-                leading_ids, trailing_ids = self._resolve_think_close_pattern(
-                    self._get_output_parser_thinking_end_text()
-                )
-                parser_trailing_ids = (
-                    self._resolve_output_parser_thinking_trailing_ids()
-                )
-                if parser_trailing_ids is not None:
-                    trailing_ids = parser_trailing_ids
-                processor = ThinkingBudgetProcessor(
-                    think_end_token_ids=think_end_ids,
-                    budget=sampling_params.thinking_budget,
-                    think_start_token_id=think_start_id,
-                    leading_token_ids=leading_ids,
-                    trailing_token_ids=trailing_ids,
-                    token_to_piece=self._thinking_budget_token_to_piece,
-                    start_in_thinking=not optional_thinking,
-                )
-                logits_processors.append(processor)
+
+                if needs_think_presence:
+                    excluded: set[int] = set(self._get_stop_tokens())
+                    newline_ids = self._encode_thinking_marker("\n")
+                    if newline_ids:
+                        excluded.update(newline_ids)
+                    logits_processors.append(
+                        ThinkingPresencePenaltyProcessor(
+                            penalty=sampling_params.thinking_presence_penalty,
+                            think_end_token_ids=think_end_ids,
+                            think_start_token_id=think_start_id,
+                            excluded_token_ids=excluded,
+                            start_in_thinking=not optional_thinking,
+                            leading_only=leading_thinking_only(self.tokenizer),
+                        )
+                    )
+
+                if needs_budget_proc:
+                    leading_ids, trailing_ids = self._resolve_think_close_pattern(
+                        self._get_output_parser_thinking_end_text()
+                    )
+                    parser_trailing_ids = (
+                        self._resolve_output_parser_thinking_trailing_ids()
+                    )
+                    if parser_trailing_ids is not None:
+                        trailing_ids = parser_trailing_ids
+                    soft_prompt_ids = None
+                    if sampling_params.thinking_soft_close:
+                        soft_text = (
+                            sampling_params.thinking_soft_prompt
+                            or "\nTime to wrap up. Let me summarize my final answer concisely.\n"
+                        )
+                        soft_prompt_ids = self._encode_thinking_marker(soft_text)
+                    budget_val = (
+                        sampling_params.thinking_budget
+                        if sampling_params.thinking_budget is not None
+                        else 10**9
+                    )
+                    processor = ThinkingBudgetProcessor(
+                        think_end_token_ids=think_end_ids,
+                        budget=budget_val,
+                        think_start_token_id=think_start_id,
+                        leading_token_ids=leading_ids,
+                        trailing_token_ids=trailing_ids,
+                        token_to_piece=self._thinking_budget_token_to_piece,
+                        start_in_thinking=not optional_thinking,
+                        soft_prompt_token_ids=soft_prompt_ids,
+                        soft_grace_tokens=sampling_params.thinking_soft_grace_tokens,
+                        loop_ngram_size=sampling_params.thinking_loop_ngram_size,
+                        loop_max_repeats=sampling_params.thinking_loop_max_repeats,
+                    )
+                    logits_processors.append(processor)
 
         # Add grammar constraint processor for structured output.
         # Reasoning-aware grammars handle thinking/output phases through

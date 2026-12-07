@@ -516,6 +516,11 @@ class ThinkingBudgetProcessor:
         trailing_token_ids: Optional[List[int]] = None,
         token_to_piece: Optional[Callable[[int], str | bytes | None]] = None,
         start_in_thinking: bool = True,
+        soft_prompt_token_ids: Optional[List[int]] = None,
+        soft_grace_tokens: Optional[int] = None,
+        loop_ngram_size: int = 0,
+        loop_max_repeats: int = 3,
+        loop_window_tokens: int = 1024,
     ):
         self._think_end_ids = think_end_token_ids
         # Full force sequence: \n + </think> + \n\n (matches training pattern)
@@ -528,23 +533,82 @@ class ThinkingBudgetProcessor:
         self._think_start_id = think_start_token_id
         self._token_to_piece = token_to_piece
 
+        self._soft_prompt_ids = list(soft_prompt_token_ids or [])
+        self._loop_ngram_size = max(0, int(loop_ngram_size))
+        self._loop_max_repeats = max(2, int(loop_max_repeats))
+        self._loop_window_tokens = max(64, int(loop_window_tokens))
+        grace = (
+            int(soft_grace_tokens)
+            if (soft_grace_tokens is not None and soft_grace_tokens > 0)
+            else min(512, max(64, int(budget * 0.12)))
+        )
+        self._grace_fallback = grace
+        if self._soft_prompt_ids and budget > len(self._soft_prompt_ids) + grace + 8:
+            self._soft_budget: Optional[int] = budget - grace
+            self._soft_grace: int = grace
+        else:
+            self._soft_budget = None
+            self._soft_grace = 0
+
         # State
         self._thinking_tokens: int = 0
         self._in_thinking: bool = start_in_thinking
         self._forcing: bool = False
+        self._forcing_soft: bool = False
         self._waiting_utf8: bool = False
+        self._waiting_utf8_soft: bool = False
         self._force_idx: int = 0
+        self._soft_idx: int = 0
+        self._soft_injected: bool = False
+        self._loop_triggered: bool = False
+        self._effective_hard_budget: int = budget
         self._done: bool = False
         self._first_call: bool = True
-        # Sliding window for multi-token end detection
+        # Sliding window for multi-token end detection & loop detection
         self._recent_tokens: List[int] = []
+        self._loop_window: List[int] = []
         self._last_token_utf8_complete: bool = True
         self._pending_utf8: bytes = b""
 
+    def _reset_thinking_cycle(self) -> None:
+        self._in_thinking = True
+        self._done = False
+        self._thinking_tokens = 0
+        self._forcing = False
+        self._forcing_soft = False
+        self._waiting_utf8 = False
+        self._waiting_utf8_soft = False
+        self._force_idx = 0
+        self._soft_idx = 0
+        self._soft_injected = False
+        self._loop_triggered = False
+        self._effective_hard_budget = self._budget
+        self._recent_tokens = []
+        self._loop_window = []
+
+    def _has_repeated_tail_ngram(self) -> bool:
+        n = self._loop_ngram_size
+        win = self._loop_window
+        if n <= 0 or len(win) < n * self._loop_max_repeats:
+            return False
+        tail = win[-n:]
+        if len(set(tail)) < min(4, n):
+            return False
+        tail0 = tail[0]
+        count = 1
+        i = len(win) - 2 * n
+        while i >= 0:
+            if win[i] == tail0 and win[i : i + n] == tail:
+                count += 1
+                if count >= self._loop_max_repeats:
+                    return True
+                i -= n
+            else:
+                i -= 1
+        return False
+
     def __call__(self, tokens, logits):
         """mlx-lm logits processor: (tokens, logits) -> logits."""
-        import mlx.core as mx
-
         # In new mlx-lm API, tokens is the full history list.
         # Accept each genuinely generated token exactly once (see grammar.py).
         n = len(tokens)
@@ -560,23 +624,61 @@ class ThinkingBudgetProcessor:
         if self._done:
             return logits
 
-        if self._forcing:
-            return self._force_next_token(logits, mx)
+        if logits is None:
+            if self._in_thinking and is_new_position:
+                self._thinking_tokens += 1
+            return None
 
-        if self._waiting_utf8:
+        import mlx.core as mx
+
+        if self._forcing:
+            return self._force_sequence_token(self._force_sequence, self._force_idx, logits, mx)
+
+        if self._forcing_soft:
+            return self._force_sequence_token(self._soft_prompt_ids, self._soft_idx, logits, mx)
+
+        if self._waiting_utf8 or self._waiting_utf8_soft:
             return logits
 
         # Resuming a dropped decode step repeats the same sampling position.
         if self._in_thinking and is_new_position:
             self._thinking_tokens += 1
-            if self._thinking_tokens >= self._budget:
+            if self._thinking_tokens >= self._effective_hard_budget:
                 if self._last_token_utf8_complete:
                     self._forcing = True
                     self._force_idx = 0
                     self._recent_tokens = []
-                    return self._force_next_token(logits, mx)
+                    return self._force_sequence_token(self._force_sequence, self._force_idx, logits, mx)
                 self._waiting_utf8 = True
                 self._recent_tokens = []
+                return logits
+
+            should_soft = (
+                self._loop_triggered
+                or (self._soft_budget is not None and self._thinking_tokens >= self._soft_budget)
+            ) and not self._soft_injected
+            if should_soft:
+                if self._soft_prompt_ids:
+                    self._effective_hard_budget = min(
+                        self._budget,
+                        self._thinking_tokens + len(self._soft_prompt_ids) + max(64, self._soft_grace or self._grace_fallback),
+                    )
+                    if self._last_token_utf8_complete:
+                        self._forcing_soft = True
+                        self._soft_idx = 0
+                        self._recent_tokens = []
+                        return self._force_sequence_token(self._soft_prompt_ids, self._soft_idx, logits, mx)
+                    self._waiting_utf8_soft = True
+                    self._recent_tokens = []
+                    return logits
+                if self._loop_triggered:
+                    if self._last_token_utf8_complete:
+                        self._forcing = True
+                        self._force_idx = 0
+                        self._recent_tokens = []
+                        return self._force_sequence_token(self._force_sequence, self._force_idx, logits, mx)
+                    self._waiting_utf8 = True
+                    self._recent_tokens = []
 
         return logits
 
@@ -586,10 +688,7 @@ class ThinkingBudgetProcessor:
 
         if self._done:
             if self._think_start_id and token_id == self._think_start_id:
-                self._in_thinking = True
-                self._done = False
-                self._thinking_tokens = 0
-                self._recent_tokens = []
+                self._reset_thinking_cycle()
             return
 
         if self._forcing:
@@ -598,6 +697,13 @@ class ThinkingBudgetProcessor:
                 self._in_thinking = False
                 self._forcing = False
                 self._done = True
+            return
+
+        if self._forcing_soft:
+            self._soft_idx += 1
+            if self._soft_idx >= len(self._soft_prompt_ids):
+                self._forcing_soft = False
+                self._soft_injected = True
             return
 
         # Detect natural close-think via sliding window
@@ -623,12 +729,30 @@ class ThinkingBudgetProcessor:
                 self._recent_tokens = []
             return
 
+        if self._waiting_utf8_soft:
+            if self._last_token_utf8_complete:
+                self._waiting_utf8_soft = False
+                self._forcing_soft = True
+                self._soft_idx = 0
+                self._recent_tokens = []
+            return
+
         # Detect re-entry into thinking (rare but possible)
         if not self._in_thinking and self._think_start_id and token_id == self._think_start_id:
-            self._in_thinking = True
-            self._done = False
-            self._thinking_tokens = 0
-            self._recent_tokens = []
+            self._reset_thinking_cycle()
+            return
+
+        if (
+            self._loop_ngram_size > 0
+            and self._in_thinking
+            and not self._soft_injected
+            and not self._loop_triggered
+        ):
+            self._loop_window.append(token_id)
+            if len(self._loop_window) > self._loop_window_tokens:
+                del self._loop_window[0]
+            if self._has_repeated_tail_ngram():
+                self._loop_triggered = True
 
     def _is_utf8_complete(self, token_id: int) -> bool:
         """Best-effort UTF-8 boundary check for accepted token bytes."""
@@ -656,12 +780,17 @@ class ThinkingBudgetProcessor:
             self._pending_utf8 = b""
             return True
 
-    def _force_next_token(self, logits, mx):
-        """Force the next token in the close-think + trailing sequence."""
-        target_id = self._force_sequence[self._force_idx]
+    @staticmethod
+    def _force_sequence_token(sequence: List[int], idx: int, logits, mx):
+        """Force the next token in ``sequence`` at ``idx``."""
+        target_id = sequence[idx]
         forced = mx.full(logits.shape, float("-inf"))
         forced[..., target_id] = 0.0
         return forced
+
+    def _force_next_token(self, logits, mx):
+        """Force the next token in the close-think + trailing sequence."""
+        return self._force_sequence_token(self._force_sequence, self._force_idx, logits, mx)
 
     # -- Speculative-decoding (vlm_mtp) support -----------------------------
     #
@@ -677,11 +806,18 @@ class ThinkingBudgetProcessor:
         "_thinking_tokens",
         "_in_thinking",
         "_forcing",
+        "_forcing_soft",
         "_waiting_utf8",
+        "_waiting_utf8_soft",
         "_force_idx",
+        "_soft_idx",
+        "_soft_injected",
+        "_loop_triggered",
+        "_effective_hard_budget",
         "_done",
         "_first_call",
         "_recent_tokens",
+        "_loop_window",
         "_last_token_utf8_complete",
         "_pending_utf8",
         "_accepted_up_to",
@@ -714,9 +850,161 @@ class ThinkingBudgetProcessor:
 
     def inert_for(self, positions: int) -> bool:
         """Whether the next ``positions`` calls leave every logit unchanged."""
-        if self._forcing or self._waiting_utf8:
+        if (
+            self._forcing
+            or self._forcing_soft
+            or self._waiting_utf8
+            or self._waiting_utf8_soft
+            or self._loop_triggered
+        ):
             return False
         if self._done:
             # A re-entry into thinking restarts the count at zero.
-            return positions < self._budget
-        return self._thinking_tokens + positions < self._budget
+            threshold = self._soft_budget if self._soft_budget is not None else self._budget
+            return positions < threshold
+        threshold = (
+            self._soft_budget
+            if (self._soft_budget is not None and not self._soft_injected)
+            else self._effective_hard_budget
+        )
+        return self._thinking_tokens + positions < threshold
+
+
+class ThinkingPresencePenaltyProcessor:
+    """Apply an additive presence penalty strictly inside ``<think>...</think>``.
+
+    Penalizes tokens already seen in the current reasoning block and becomes a
+    zero-cost no-op as soon as the closing think tag is emitted, so final
+    code/text output suffers zero repetition-suppression side effects.
+    Implements ``snapshot_state`` / ``restore_state`` for DFlash2 / MTP verify.
+    """
+
+    _SNAPSHOT_ATTRS = (
+        "_in_thinking",
+        "_done",
+        "_recent_tokens",
+        "_seen_ids",
+        "_seen_list",
+        "_accepted_up_to",
+    )
+
+    def __init__(
+        self,
+        penalty: float,
+        think_end_token_ids: List[int],
+        think_start_token_id: Optional[int] = None,
+        excluded_token_ids: Optional[Sequence[int]] = None,
+        start_in_thinking: bool = True,
+        leading_only: bool = True,
+    ):
+        self._penalty = float(penalty)
+        self._think_end_ids = list(think_end_token_ids)
+        self._think_start_id = think_start_token_id
+        self._leading_only = bool(leading_only)
+        excluded: set[int] = set(self._think_end_ids)
+        if think_start_token_id is not None:
+            excluded.add(int(think_start_token_id))
+        if excluded_token_ids:
+            excluded.update(int(t) for t in excluded_token_ids)
+        self._excluded = frozenset(excluded)
+
+        self._in_thinking: bool = bool(start_in_thinking)
+        self._done: bool = False
+        self._recent_tokens: List[int] = []
+        self._seen_ids: set[int] = set()
+        self._seen_list: List[int] = []
+
+    def __call__(self, tokens, logits):
+        n = len(tokens)
+        if not hasattr(self, "_accepted_up_to"):
+            self._accepted_up_to = n
+        elif n > self._accepted_up_to:
+            for i in range(self._accepted_up_to, n):
+                self._update_state(int(tokens[i]))
+            self._accepted_up_to = n
+
+        if (
+            logits is None
+            or self._done
+            or not self._in_thinking
+            or self._penalty <= 0.0
+            or not self._seen_list
+        ):
+            return logits
+
+        import mlx.core as mx
+
+        idx = mx.array(self._seen_list, dtype=mx.int32)
+        out = mx.array(logits)
+        out[..., idx] = out[..., idx] - mx.array(self._penalty, dtype=out.dtype)
+        return out
+
+    def _update_state(self, token_id: int) -> None:
+        if self._done:
+            if not self._leading_only and self._think_start_id and token_id == self._think_start_id:
+                self._in_thinking = True
+                self._done = False
+                self._recent_tokens = []
+                self._seen_ids = set()
+                self._seen_list = []
+            return
+
+        if len(self._think_end_ids) == 1:
+            if token_id == self._think_end_ids[0]:
+                self._in_thinking = False
+                self._done = True
+                self._seen_ids.clear()
+                self._seen_list.clear()
+                return
+        elif self._think_end_ids:
+            self._recent_tokens.append(token_id)
+            if len(self._recent_tokens) > len(self._think_end_ids):
+                self._recent_tokens.pop(0)
+            if self._recent_tokens == self._think_end_ids:
+                self._in_thinking = False
+                self._done = True
+                self._seen_ids.clear()
+                self._seen_list.clear()
+                return
+
+        if not self._in_thinking:
+            if self._think_start_id and token_id == self._think_start_id:
+                self._in_thinking = True
+                self._recent_tokens = []
+            return
+
+        if token_id not in self._excluded and token_id not in self._seen_ids:
+            self._seen_ids.add(token_id)
+            self._seen_list.append(token_id)
+
+    def snapshot_state(self) -> dict:
+        state: dict = {}
+        for name in self._SNAPSHOT_ATTRS:
+            if not hasattr(self, name):
+                continue
+            value = getattr(self, name)
+            if isinstance(value, list):
+                value = list(value)
+            elif isinstance(value, set):
+                value = set(value)
+            state[name] = value
+        return state
+
+    def restore_state(self, state: dict) -> None:
+        for name in self._SNAPSHOT_ATTRS:
+            if name in state:
+                value = state[name]
+                if isinstance(value, list):
+                    value = list(value)
+                elif isinstance(value, set):
+                    value = set(value)
+                setattr(self, name, value)
+            elif name == "_accepted_up_to" and hasattr(self, name):
+                delattr(self, name)
+
+    def inert_for(self, positions: int) -> bool:
+        if self._penalty <= 0.0:
+            return True
+        if self._done and self._leading_only:
+            return True
+        return False

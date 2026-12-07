@@ -145,6 +145,13 @@ class SamplingParams:
 
     # Thinking budget (None = unlimited thinking)
     thinking_budget: Optional[int] = None
+    # Soft wrap-up injection, n-gram loop early-close, and thinking-only presence penalty
+    thinking_soft_close: bool = False
+    thinking_soft_prompt: Optional[str] = None
+    thinking_soft_grace_tokens: Optional[int] = None
+    thinking_loop_ngram_size: int = 0
+    thinking_loop_max_repeats: int = 3
+    thinking_presence_penalty: float = 0.0
 
     # Per-request recurrent loop depth override for looped checkpoints (None = model default)
     loop_passes: Optional[int] = None
