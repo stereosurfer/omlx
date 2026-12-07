@@ -463,6 +463,14 @@ class RequestOutput:
 
     # Tool calls (for Harmony and other models with tool calling support)
     tool_calls: Optional[List[Dict[str, str]]] = None
+    tool_call_failed: bool = False
+    # Structured channel deltas/totals from token-ID output parsers (e.g., Qwen4)
+    reasoning_delta: Optional[str] = None
+    content_delta: Optional[str] = None
+    reasoning_text: Optional[str] = None
+    content_text: Optional[str] = None
+    parsed_channels: bool = False
+    authoritative_tool_calls: bool = False
     # One entry per token in new_token_ids when the request asked for logprobs.
     logprobs: Optional[List[TokenLogprob]] = None
     # Prefix cache stats

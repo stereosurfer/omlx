@@ -213,6 +213,14 @@ class GenerationOutput:
     finished: bool = True
     # For tool calling (Harmony and other models)
     tool_calls: Optional[List[Dict[str, Any]]] = None
+    tool_call_failed: bool = False
+    # Structured channel deltas/totals from token-ID output parsers (e.g., Qwen4)
+    reasoning_delta: Optional[str] = None
+    content_delta: Optional[str] = None
+    reasoning_text: Optional[str] = None
+    content_text: Optional[str] = None
+    parsed_channels: bool = False
+    authoritative_tool_calls: bool = False
     # Per-token logprobs: the new tokens when streaming, all tokens otherwise.
     logprobs: Optional[List[TokenLogprob]] = None
     # Prefix cache stats
@@ -374,7 +382,16 @@ class BaseEngine(ABC):
                 )
                 for probe in ("A", "B")
             )
-            if isinstance(a, str) and isinstance(b, str):
+            a_ids = getattr(a, "token_ids", None)
+            b_ids = getattr(b, "token_ids", None)
+            if a_ids is not None and b_ids is not None:
+                prefix_len = next(
+                    (i for i, (x, y) in enumerate(zip(a_ids, b_ids)) if x != y),
+                    min(len(a_ids), len(b_ids)),
+                )
+                if prefix_len:
+                    ids = list(a_ids[:prefix_len])
+            elif isinstance(a, str) and isinstance(b, str):
                 n = next(
                     (i for i, (x, y) in enumerate(zip(a, b)) if x != y),
                     min(len(a), len(b)),

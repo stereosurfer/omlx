@@ -50,6 +50,9 @@ class OutputParserTokenResult:
     visible_text: str = ""
     is_stop: bool = False
     record_token: bool | None = None
+    reasoning_delta: str = ""
+    content_delta: str = ""
+    parsed_channels: bool = False
 
 
 @dataclass
@@ -62,6 +65,12 @@ class OutputParserFinalizeResult:
     tool_calls: list[dict[str, str]] = field(default_factory=list)
     finish_reason: str | None = None
     tool_call_failed: bool = False
+    reasoning_delta: str = ""
+    content_delta: str = ""
+    reasoning_text: str = ""
+    content_text: str = ""
+    parsed_channels: bool = False
+    authoritative_tool_calls: bool = False
 
 
 class OutputParserSession(Protocol):
@@ -1672,6 +1681,40 @@ def detect_output_parser(
                 _MINIMAX_TOOL_CALL_END,
             ),
         )
+
+    from omlx.adapter.qwen4 import (
+        Qwen4OutputParserSession,
+        is_qwen4_model,
+        resolve_qwen4_special_token_ids,
+    )
+
+    if is_qwen4_model(model_name, model_config):
+        qwen4_ids = resolve_qwen4_special_token_ids(tokenizer)
+        if qwen4_ids is not None:
+            return OutputParserFactory(
+                kind="qwen4",
+                create_session=lambda session_tokenizer, _ids=qwen4_ids: Qwen4OutputParserSession(
+                    session_tokenizer,
+                    resolve_qwen4_special_token_ids(session_tokenizer) or _ids,
+                ),
+                create_session_with_tools=(
+                    lambda session_tokenizer, tools, _ids=qwen4_ids: Qwen4OutputParserSession(
+                        session_tokenizer,
+                        resolve_qwen4_special_token_ids(session_tokenizer) or _ids,
+                        tools=tools,
+                    )
+                ),
+                stop_token_ids=set(qwen4_ids.stop_ids),
+                thinking_start_text="<think>",
+                thinking_start_output_text="<think>\n",
+                thinking_end_text="</think>",
+                protocol_marker_texts=(
+                    "<think>",
+                    "</think>",
+                    "<tool_call>",
+                    "</tool_call>",
+                ),
+            )
 
     return None
 

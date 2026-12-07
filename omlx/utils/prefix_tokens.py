@@ -127,6 +127,9 @@ def encode_prompt(
     tokenizer: Any, cache: PrefixTokenCache | None, prompt: str
 ) -> list[int]:
     """``tokenizer.encode(prompt)``, through ``cache`` for long prompts."""
+    token_ids = getattr(prompt, "token_ids", None)
+    if token_ids is not None:
+        return list(token_ids)
     if cache is not None and len(prompt) >= MIN_CHARS:
         return cache.encode(prompt)
     return list(tokenizer.encode(prompt))

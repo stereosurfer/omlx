@@ -8854,6 +8854,20 @@ class Scheduler:
             if stop_prefix_chars:
                 prefix = prefix[:-stop_prefix_chars]
             output.new_text = prefix + output.new_text
+            if output.parsed_channels or any(chunk.parsed_channels for _, chunk in pending):
+                output.parsed_channels = True
+                reasoning_prefix = "".join(
+                    (chunk.reasoning_delta or "") for _, chunk in pending
+                )
+                content_prefix = "".join(
+                    (chunk.content_delta or "") for _, chunk in pending
+                )
+                if stop_prefix_chars:
+                    content_prefix = content_prefix[:-stop_prefix_chars]
+                output.reasoning_delta = reasoning_prefix + (
+                    output.reasoning_delta or ""
+                )
+                output.content_delta = content_prefix + (output.content_delta or "")
             output.new_token_ids = []
             if prefix and pending:
                 output.generated_at = pending[0][1].generated_at
@@ -8913,6 +8927,27 @@ class Scheduler:
             request.output_text = terminal_output.output_text
 
             terminal_output.new_text = safe_stream_text
+            if terminal_output.parsed_channels or any(
+                mo.parsed_channels for mo in matched_outputs
+            ):
+                terminal_output.parsed_channels = True
+                matched_content_text = "".join(
+                    (mo.content_delta or "") for mo in matched_outputs
+                )
+                terminal_output.reasoning_delta = "".join(
+                    (mo.reasoning_delta or "") for mo in matched_outputs
+                )
+                terminal_output.content_delta = strip_matched_prefix(
+                    matched_content_text
+                )
+                if (
+                    suppressed_stream_text
+                    and terminal_output.content_text is not None
+                    and terminal_output.content_text.endswith(suppressed_stream_text)
+                ):
+                    terminal_output.content_text = terminal_output.content_text[
+                        :-len(suppressed_stream_text)
+                    ]
             terminal_output.new_token_ids = []
             if safe_stream_text and matched_outputs:
                 terminal_output.generated_at = matched_outputs[0].generated_at
@@ -12384,7 +12419,10 @@ class Scheduler:
 
         # Tokenize if needed
         if request.prompt_token_ids is None:
-            if isinstance(request.prompt, str):
+            prompt_token_ids = getattr(request.prompt, "token_ids", None)
+            if prompt_token_ids is not None:
+                request.prompt_token_ids = list(prompt_token_ids)
+            elif isinstance(request.prompt, str):
                 request.prompt_token_ids = self.tokenizer.encode(request.prompt)
             else:
                 request.prompt_token_ids = list(request.prompt)
@@ -15265,6 +15303,9 @@ class Scheduler:
             # Only append token if not stopping due to EOS token
             new_text = ""
             stop_prefix_chars = None
+            parser_reasoning_delta: str | None = None
+            parser_content_delta: str | None = None
+            parser_parsed_channels = False
 
             # Check if this request uses a protocol-specific output parser
             parser_session = self._get_output_parser_session(request_id)
@@ -15272,6 +15313,16 @@ class Scheduler:
             if parser_session is not None and not is_stop:
                 parser_result = parser_session.process_token(response.token)
                 new_text = parser_result.stream_text
+                parser_parsed_channels = bool(
+                    getattr(parser_result, "parsed_channels", False)
+                )
+                if parser_parsed_channels:
+                    parser_reasoning_delta = (
+                        getattr(parser_result, "reasoning_delta", "") or ""
+                    )
+                    parser_content_delta = (
+                        getattr(parser_result, "content_delta", "") or ""
+                    )
                 if parser_result.visible_text:
                     request.output_text += parser_result.visible_text
 
@@ -15316,7 +15367,9 @@ class Scheduler:
             # Stop strings skip the leading think block, including the token
             # that closes it (#3943).
             in_reasoning = False
-            if think is not None:
+            if parser_parsed_channels:
+                in_reasoning = getattr(parser_session, "_state", None) == "thinking"
+            elif think is not None:
                 if not is_stop and think.advance(response.token):
                     in_reasoning = True
                     stop_state.answer_token_start = len(request.output_token_ids)
@@ -15353,6 +15406,10 @@ class Scheduler:
                     response.finish_reason = "stop"
                     stop_prefix_chars = max(0, prev_len - match)
                     new_text = new_text[: max(0, match - prev_len)]
+                    if parser_parsed_channels and parser_content_delta is not None:
+                        parser_content_delta = parser_content_delta[
+                            : max(0, match - prev_len)
+                        ]
 
             # Prepend <think> tag for first chunk if this is a reasoning model.
             # Protocol parsers may expose a normalized prefix when their prompt
@@ -15394,6 +15451,9 @@ class Scheduler:
                 request_id=request_id,
                 new_token_ids=[response.token] if not is_stop else [],
                 new_text=new_text,
+                reasoning_delta=parser_reasoning_delta,
+                content_delta=parser_content_delta,
+                parsed_channels=parser_parsed_channels,
                 logprobs=token_logprobs,
                 # Only the terminal chunk's cumulative ids are read.
                 output_token_ids=list(request.output_token_ids) if is_finished else [],
@@ -15445,6 +15505,7 @@ class Scheduler:
                     if stop_prefix_chars is not None:
                         final_result.stream_text = ""
                         final_result.visible_text = ""
+                        final_result.content_delta = ""
                         final_result.tool_calls = []
                         final_result.finish_reason = None
                     if final_result.stream_text:
@@ -15459,6 +15520,26 @@ class Scheduler:
                             stop_state.visible_start += len(
                                 final_result.output_text_prefix
                             )
+                    if getattr(final_result, "parsed_channels", False):
+                        output.parsed_channels = True
+                        output.reasoning_delta = (output.reasoning_delta or "") + (
+                            getattr(final_result, "reasoning_delta", "") or ""
+                        )
+                        output.content_delta = (output.content_delta or "") + (
+                            getattr(final_result, "content_delta", "") or ""
+                        )
+                        output.reasoning_text = (
+                            getattr(final_result, "reasoning_text", "") or ""
+                        )
+                        output.content_text = (
+                            getattr(final_result, "content_text", "") or ""
+                        )
+                        output.authoritative_tool_calls = bool(
+                            getattr(final_result, "authoritative_tool_calls", False)
+                        )
+                        output.tool_call_failed = bool(
+                            getattr(final_result, "tool_call_failed", False)
+                        )
                     if final_result.tool_calls:
                         output.tool_calls = final_result.tool_calls
                     if final_result.finish_reason:
@@ -15540,6 +15621,22 @@ class Scheduler:
                     if cut is not None:
                         output.output_text = output.output_text[:cut]
                         request.output_text = output.output_text
+                if (
+                    is_stop
+                    and output.parsed_channels
+                    and output.content_text is not None
+                    and (request.sampling_params.stop or [])
+                ):
+                    content_matches = [
+                        output.content_text.find(ss)
+                        for ss in (request.sampling_params.stop or [])
+                        if ss
+                    ]
+                    content_cut = min(
+                        (pos for pos in content_matches if pos >= 0), default=None
+                    )
+                    if content_cut is not None:
+                        output.content_text = output.content_text[:content_cut]
 
                 # Extract cache for future reuse.
                 # In the new API, prompt_cache is a direct value (not callable).

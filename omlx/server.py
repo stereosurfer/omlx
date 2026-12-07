@@ -5573,52 +5573,75 @@ async def create_chat_completion(
             )
 
             # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
-                raw_text,
-                leading_only=_leading_thinking_only(engine),
-                truncated=output.finish_reason == "length",
-                start_in_thinking=_chat_prompt_opens_thinking(
-                    engine, messages, chat_kwargs
-                ),
-            )
-            cleaned_thinking = sanitize_tool_call_markup(
-                thinking_content, engine.tokenizer
-            )
-
-            # Protocol parsers can return structured tool_calls directly.
-            if output.tool_calls:
-                tool_calls = _convert_parser_tool_calls(output.tool_calls)
-                cleaned_text = regular_content
-            else:
-                extraction = extract_tool_calls_with_thinking(
-                    thinking_content,
-                    regular_content,
-                    tokenizer=engine.tokenizer,
-                    tools=tools_for_template,
-                    finish_reason=output.finish_reason,
+            if getattr(output, "parsed_channels", False):
+                cleaned_thinking = (
+                    sanitize_tool_call_markup(
+                        getattr(output, "reasoning_text", None) or "",
+                        engine.tokenizer,
+                    )
+                    if not getattr(output, "authoritative_tool_calls", False)
+                    else (getattr(output, "reasoning_text", None) or "")
                 )
-                cleaned_text = extraction.cleaned_text
-                tool_calls = extraction.tool_calls
-                recovered, withheld_payload = _nonstream_recovery_text(
-                    extraction,
-                    regular_content,
-                    output,
-                    engine.tokenizer,
-                    tools_for_template,
+                cleaned_text = getattr(output, "content_text", None) or ""
+                if output.tool_calls:
+                    tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                else:
+                    tool_calls = None
+                    if (
+                        getattr(output, "tool_call_failed", False)
+                        and output.finish_reason != "length"
+                        and tools_for_template
+                    ):
+                        raise _ToolCallGenerationError(
+                            "Malformed tool call payload detected by token-ID parser."
+                        )
+            else:
+                raw_text = clean_special_tokens(output.text) if output.text else ""
+                thinking_content, regular_content = extract_thinking(
+                    raw_text,
+                    leading_only=_leading_thinking_only(engine),
+                    truncated=output.finish_reason == "length",
                     start_in_thinking=_chat_prompt_opens_thinking(
                         engine, messages, chat_kwargs
                     ),
                 )
-                if recovered is not None:
-                    cleaned_text = recovered
-                elif failure := _tool_call_failure(
-                    extraction,
-                    withheld_payload=withheld_payload,
-                    finish_reason=output.finish_reason,
-                ):
-                    raise _ToolCallGenerationError(failure["error"])
-                cleaned_thinking = extraction.cleaned_thinking
+                cleaned_thinking = sanitize_tool_call_markup(
+                    thinking_content, engine.tokenizer
+                )
+
+                # Protocol parsers can return structured tool_calls directly.
+                if output.tool_calls:
+                    tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                    cleaned_text = regular_content
+                else:
+                    extraction = extract_tool_calls_with_thinking(
+                        thinking_content,
+                        regular_content,
+                        tokenizer=engine.tokenizer,
+                        tools=tools_for_template,
+                        finish_reason=output.finish_reason,
+                    )
+                    cleaned_text = extraction.cleaned_text
+                    tool_calls = extraction.tool_calls
+                    recovered, withheld_payload = _nonstream_recovery_text(
+                        extraction,
+                        regular_content,
+                        output,
+                        engine.tokenizer,
+                        tools_for_template,
+                        start_in_thinking=_chat_prompt_opens_thinking(
+                            engine, messages, chat_kwargs
+                        ),
+                    )
+                    if recovered is not None:
+                        cleaned_text = recovered
+                    elif failure := _tool_call_failure(
+                        extraction,
+                        withheld_payload=withheld_payload,
+                        finish_reason=output.finish_reason,
+                    ):
+                        raise _ToolCallGenerationError(failure["error"])
+                    cleaned_thinking = extraction.cleaned_thinking
 
             # Process response_format if specified
             if response_format and not tool_calls:
@@ -5990,7 +6013,10 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "harmony"
     if reasoning_parser is None and engine.model_type in INKLING2_MODEL_TYPES:
         return "inkling2"
-    if reasoning_parser is None and engine.model_type == "qwen4_moe":
+    if reasoning_parser is None and (
+        is_qwen4_exp_model_type(engine.model_type)
+        or engine.model_type in ("qwen4_moe_text", "qwen4_exp_text")
+    ):
         return "qwen4"
     return reasoning_parser
 
@@ -6553,6 +6579,9 @@ def _render_chat_prompt_for_thinking_detection(
             template_kwargs.pop("enable_thinking", None)
             prompt = tokenizer.apply_chat_template(template_messages, **template_kwargs)
 
+    prompt_ids = getattr(prompt, "token_ids", None)
+    if prompt_ids is not None:
+        return str(prompt), [int(token_id) for token_id in prompt_ids]
     if isinstance(prompt, str):
         return prompt, None
     if isinstance(prompt, list):
@@ -6980,12 +7009,21 @@ async def stream_chat_completion(
             if output.new_text:
                 accumulated_text += output.new_text
 
-            if stream_content and output.new_text:
-                thinking_delta, content_delta = thinking_parser.feed(output.new_text)
+            output_parsed_channels = bool(getattr(output, "parsed_channels", False))
+            has_channel_deltas = output_parsed_channels and bool(
+                getattr(output, "reasoning_delta", None)
+                or getattr(output, "content_delta", None)
+            )
+            if stream_content and (output.new_text or has_channel_deltas):
+                if output_parsed_channels:
+                    thinking_delta = getattr(output, "reasoning_delta", None) or ""
+                    content_delta = getattr(output, "content_delta", None) or ""
+                else:
+                    thinking_delta, content_delta = thinking_parser.feed(output.new_text)
 
                 # Emit reasoning_content delta
                 if thinking_delta:
-                    if thinking_filter:
+                    if thinking_filter and not output_parsed_channels:
                         thinking_delta = thinking_filter.feed(thinking_delta)
                         # Thinking-channel calls are terminal fallback only:
                         # content-channel calls take precedence, so they cannot
@@ -7016,7 +7054,7 @@ async def stream_chat_completion(
                 # tools are present so clients see clean streamed text.
                 if content_delta:
                     ordered_segments: list[ToolCallStreamSegment] = []
-                    if tool_filter:
+                    if tool_filter and not output_parsed_channels:
                         content_delta = tool_filter.feed(content_delta)
                         if stream_completed_qwen_tools:
                             ordered_segments = tool_filter.take_ordered_segments()
@@ -7132,7 +7170,10 @@ async def stream_chat_completion(
         await _aclose_async_iterator(engine_stream)
 
     # Flush remaining buffered content from thinking/tool-call parsers
-    if stream_content:
+    last_parsed_channels = bool(
+        last_output is not None and getattr(last_output, "parsed_channels", False)
+    )
+    if stream_content and not last_parsed_channels:
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
             has_tool_calls=bool(last_output and last_output.tool_calls)
@@ -7217,11 +7258,73 @@ async def stream_chat_completion(
     tool_failure = None
     parse_errors: tuple = ()
     cleaned_text = accumulated_text
-    terminal_tool_calls_authoritative = bool(last_output and last_output.tool_calls)
+    authoritative_parser_tools = bool(
+        last_output is not None
+        and getattr(last_output, "authoritative_tool_calls", False)
+    )
+    terminal_tool_calls_authoritative = bool(
+        (last_output and last_output.tool_calls) or authoritative_parser_tools
+    )
     if last_output and last_output.tool_calls:
         # Protocol parser already extracted structured tool calls.
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
-        cleaned_text = ""
+        cleaned_text = (
+            (getattr(last_output, "content_text", None) or "")
+            if last_parsed_channels
+            else ""
+        )
+    elif last_parsed_channels and authoritative_parser_tools:
+        cleaned_thinking = getattr(last_output, "reasoning_text", None) or ""
+        cleaned_text = getattr(last_output, "content_text", None) or ""
+        if (
+            getattr(last_output, "tool_call_failed", False)
+            and last_output.finish_reason != "length"
+            and has_tools
+        ):
+            tool_failure = {
+                "error": {
+                    "message": "Malformed tool call payload detected by token-ID parser.",
+                    "type": "tool_call_error",
+                }
+            }
+        if request.response_format and cleaned_text:
+            cleaned_text, _, is_valid, error = parse_json_output(
+                cleaned_text, request.response_format
+            )
+            if not is_valid:
+                logger.warning(f"JSON validation failed: {error}")
+        if not stream_content:
+            if cleaned_thinking:
+                accumulated_reasoning += cleaned_thinking
+                chunk = ChatCompletionChunk(
+                    id=response_id,
+                    model=request.model,
+                    choices=[
+                        ChatCompletionChunkChoice(
+                            delta=ChatCompletionChunkDelta(
+                                reasoning_content=cleaned_thinking
+                            ),
+                            finish_reason=None,
+                        )
+                    ],
+                )
+                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                mark_visible_delta()
+                yield event
+            if cleaned_text:
+                chunk = ChatCompletionChunk(
+                    id=response_id,
+                    model=request.model,
+                    choices=[
+                        ChatCompletionChunkChoice(
+                            delta=ChatCompletionChunkDelta(content=cleaned_text),
+                            finish_reason=None,
+                        )
+                    ],
+                )
+                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                mark_visible_delta()
+                yield event
     elif has_tools:
         # Separate thinking from content, then parse tool calls from content
         # (falls back to thinking content for small models)
@@ -7650,7 +7753,12 @@ async def stream_anthropic_messages(
                 template_kwargs.update(kwargs["chat_template_kwargs"])
             prompt = engine.tokenizer.apply_chat_template(messages, **template_kwargs)
             # Tokenize to count
-            tokens = engine.tokenizer.encode(prompt)
+            prompt_ids = getattr(prompt, "token_ids", None)
+            tokens = (
+                list(prompt_ids)
+                if prompt_ids is not None
+                else engine.tokenizer.encode(prompt)
+            )
             estimated_input_tokens = len(tokens)
     except Exception as e:
         logger.debug(f"Could not estimate input tokens: {e}")
@@ -7671,13 +7779,22 @@ async def stream_anthropic_messages(
             if first_token_time is None and output.new_text:
                 first_token_time = time.perf_counter()
 
-            if output.new_text:
+            output_parsed_channels = bool(getattr(output, "parsed_channels", False))
+            has_channel_deltas = output_parsed_channels and bool(
+                getattr(output, "reasoning_delta", None)
+                or getattr(output, "content_delta", None)
+            )
+            if output.new_text or has_channel_deltas:
                 accumulated_text += output.new_text
-                thinking_delta, content_delta = thinking_parser.feed(output.new_text)
+                if output_parsed_channels:
+                    thinking_delta = getattr(output, "reasoning_delta", None) or ""
+                    content_delta = getattr(output, "content_delta", None) or ""
+                else:
+                    thinking_delta, content_delta = thinking_parser.feed(output.new_text)
 
                 # Emit thinking content as thinking block
                 if thinking_delta:
-                    if thinking_filter:
+                    if thinking_filter and not output_parsed_channels:
                         thinking_delta = thinking_filter.feed(thinking_delta)
                     if thinking_delta:
                         # Close any open text block before starting a new
@@ -7701,7 +7818,7 @@ async def stream_anthropic_messages(
                 # Emit regular content as text block — filter tool-call
                 # markup when a known start marker is available.
                 if content_delta:
-                    if tool_filter:
+                    if tool_filter and not output_parsed_channels:
                         content_delta = tool_filter.feed(content_delta)
                     if content_delta:
                         # When tools are requested AND we haven't yet opened
@@ -7757,11 +7874,17 @@ async def stream_anthropic_messages(
         await _aclose_async_iterator(engine_stream)
 
     # Flush remaining buffered content from thinking parser
-    thinking_delta, content_delta = thinking_parser.finish(
-        truncated=last_output is not None and last_output.finish_reason == "length",
-        has_tool_calls=bool(last_output and last_output.tool_calls)
-        or (thinking_filter is not None and thinking_filter.call_markup_seen),
+    last_parsed_channels = bool(
+        last_output is not None and getattr(last_output, "parsed_channels", False)
     )
+    if not last_parsed_channels:
+        thinking_delta, content_delta = thinking_parser.finish(
+            truncated=last_output is not None and last_output.finish_reason == "length",
+            has_tool_calls=bool(last_output and last_output.tool_calls)
+            or (thinking_filter is not None and thinking_filter.call_markup_seen),
+        )
+    else:
+        thinking_delta, content_delta = "", ""
     if thinking_delta:
         if thinking_filter:
             thinking_delta = thinking_filter.feed(thinking_delta)
@@ -7778,7 +7901,7 @@ async def stream_anthropic_messages(
             yield create_thinking_delta_event(
                 index=block_index, thinking=thinking_delta
             )
-    if thinking_filter:
+    if thinking_filter and not last_parsed_channels:
         remaining_thinking = thinking_filter.finish()
         if remaining_thinking:
             if text_block_started:
@@ -7809,7 +7932,7 @@ async def stream_anthropic_messages(
             yield create_text_delta_event(index=block_index, text=content_delta)
 
     # Flush any remaining buffered content from the tool-call filter
-    if tool_filter:
+    if tool_filter and not last_parsed_channels:
         remaining = tool_filter.finish()
         # Same guard as the delta path above: the filter can now flush
         # held newlines here, and pure whitespace must not open a
@@ -7837,9 +7960,25 @@ async def stream_anthropic_messages(
     tool_calls = None
     tool_failure = None
     parse_errors: tuple = ()
+    authoritative_parser_tools = bool(
+        last_output is not None
+        and getattr(last_output, "authoritative_tool_calls", False)
+    )
     if last_output and last_output.tool_calls:
         # Protocol parser already extracted structured tool calls.
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
+    elif last_parsed_channels and authoritative_parser_tools:
+        if (
+            getattr(last_output, "tool_call_failed", False)
+            and last_output.finish_reason != "length"
+            and kwargs.get("tools")
+        ):
+            tool_failure = {
+                "error": {
+                    "message": "Malformed tool call payload detected by token-ID parser.",
+                    "type": "tool_call_error",
+                }
+            }
     elif kwargs.get("tools"):
         # Non-Harmony: separate thinking, then parse tool calls from content
         # (falls back to thinking content for small models)
@@ -8434,52 +8573,75 @@ async def create_anthropic_message(
             )
 
             # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
-                raw_text,
-                leading_only=_leading_thinking_only(engine),
-                truncated=output.finish_reason == "length",
-                start_in_thinking=_chat_prompt_opens_thinking(
-                    engine, messages, chat_kwargs
-                ),
-            )
-            cleaned_thinking = sanitize_tool_call_markup(
-                thinking_content, engine.tokenizer
-            )
-
-            # Protocol parsers can return structured tool_calls directly.
-            if output.tool_calls:
-                tool_calls = _convert_parser_tool_calls(output.tool_calls)
-                cleaned_text = regular_content
-            else:
-                extraction = extract_tool_calls_with_thinking(
-                    thinking_content,
-                    regular_content,
-                    tokenizer=engine.tokenizer,
-                    tools=internal_tools,
-                    finish_reason=output.finish_reason,
+            if getattr(output, "parsed_channels", False):
+                cleaned_thinking = (
+                    sanitize_tool_call_markup(
+                        getattr(output, "reasoning_text", None) or "",
+                        engine.tokenizer,
+                    )
+                    if not getattr(output, "authoritative_tool_calls", False)
+                    else (getattr(output, "reasoning_text", None) or "")
                 )
-                cleaned_text = extraction.cleaned_text
-                tool_calls = extraction.tool_calls
-                recovered, withheld_payload = _nonstream_recovery_text(
-                    extraction,
-                    regular_content,
-                    output,
-                    engine.tokenizer,
-                    internal_tools,
+                cleaned_text = getattr(output, "content_text", None) or ""
+                if output.tool_calls:
+                    tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                else:
+                    tool_calls = None
+                    if (
+                        getattr(output, "tool_call_failed", False)
+                        and output.finish_reason != "length"
+                        and internal_tools
+                    ):
+                        raise _ToolCallGenerationError(
+                            "Malformed tool call payload detected by token-ID parser."
+                        )
+            else:
+                raw_text = clean_special_tokens(output.text) if output.text else ""
+                thinking_content, regular_content = extract_thinking(
+                    raw_text,
+                    leading_only=_leading_thinking_only(engine),
+                    truncated=output.finish_reason == "length",
                     start_in_thinking=_chat_prompt_opens_thinking(
                         engine, messages, chat_kwargs
                     ),
                 )
-                if recovered is not None:
-                    cleaned_text = recovered
-                elif failure := _tool_call_failure(
-                    extraction,
-                    withheld_payload=withheld_payload,
-                    finish_reason=output.finish_reason,
-                ):
-                    raise _ToolCallGenerationError(failure["error"])
-                cleaned_thinking = extraction.cleaned_thinking
+                cleaned_thinking = sanitize_tool_call_markup(
+                    thinking_content, engine.tokenizer
+                )
+
+                # Protocol parsers can return structured tool_calls directly.
+                if output.tool_calls:
+                    tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                    cleaned_text = regular_content
+                else:
+                    extraction = extract_tool_calls_with_thinking(
+                        thinking_content,
+                        regular_content,
+                        tokenizer=engine.tokenizer,
+                        tools=internal_tools,
+                        finish_reason=output.finish_reason,
+                    )
+                    cleaned_text = extraction.cleaned_text
+                    tool_calls = extraction.tool_calls
+                    recovered, withheld_payload = _nonstream_recovery_text(
+                        extraction,
+                        regular_content,
+                        output,
+                        engine.tokenizer,
+                        internal_tools,
+                        start_in_thinking=_chat_prompt_opens_thinking(
+                            engine, messages, chat_kwargs
+                        ),
+                    )
+                    if recovered is not None:
+                        cleaned_text = recovered
+                    elif failure := _tool_call_failure(
+                        extraction,
+                        withheld_payload=withheld_payload,
+                        finish_reason=output.finish_reason,
+                    ):
+                        raise _ToolCallGenerationError(failure["error"])
+                    cleaned_thinking = extraction.cleaned_thinking
 
             # Reverse Gemma 4 parameter renaming
             if tool_calls and "gemma" in (resolved_model or "").lower():
@@ -9271,52 +9433,75 @@ async def create_response(
             )
 
             # Process output text
-            raw_text = clean_special_tokens(output.text) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
-                raw_text,
-                leading_only=_leading_thinking_only(engine),
-                truncated=output.finish_reason == "length",
-                start_in_thinking=_chat_prompt_opens_thinking(
-                    engine, messages, chat_kwargs
-                ),
-            )
-
-            # Parse tool calls
-            if output.tool_calls:
-                tool_calls = _convert_parser_tool_calls(output.tool_calls)
-                cleaned_text = regular_content
-                cleaned_thinking = sanitize_tool_call_markup(
-                    thinking_content, engine.tokenizer
+            if getattr(output, "parsed_channels", False):
+                cleaned_thinking = (
+                    sanitize_tool_call_markup(
+                        getattr(output, "reasoning_text", None) or "",
+                        engine.tokenizer,
+                    )
+                    if not getattr(output, "authoritative_tool_calls", False)
+                    else (getattr(output, "reasoning_text", None) or "")
                 )
+                cleaned_text = getattr(output, "content_text", None) or ""
+                if output.tool_calls:
+                    tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                else:
+                    tool_calls = None
+                    if (
+                        getattr(output, "tool_call_failed", False)
+                        and output.finish_reason != "length"
+                        and tools_for_template
+                    ):
+                        raise _ToolCallGenerationError(
+                            "Malformed tool call payload detected by token-ID parser."
+                        )
             else:
-                extraction = extract_tool_calls_with_thinking(
-                    thinking_content,
-                    regular_content,
-                    tokenizer=engine.tokenizer,
-                    tools=tools_for_template,
-                    finish_reason=output.finish_reason,
-                )
-                cleaned_text = extraction.cleaned_text
-                tool_calls = extraction.tool_calls
-                recovered, withheld_payload = _nonstream_recovery_text(
-                    extraction,
-                    regular_content,
-                    output,
-                    engine.tokenizer,
-                    tools_for_template,
+                raw_text = clean_special_tokens(output.text) if output.text else ""
+                thinking_content, regular_content = extract_thinking(
+                    raw_text,
+                    leading_only=_leading_thinking_only(engine),
+                    truncated=output.finish_reason == "length",
                     start_in_thinking=_chat_prompt_opens_thinking(
                         engine, messages, chat_kwargs
                     ),
                 )
-                if recovered is not None:
-                    cleaned_text = recovered
-                elif failure := _tool_call_failure(
-                    extraction,
-                    withheld_payload=withheld_payload,
-                    finish_reason=output.finish_reason,
-                ):
-                    raise _ToolCallGenerationError(failure["error"])
-                cleaned_thinking = extraction.cleaned_thinking
+
+                # Parse tool calls
+                if output.tool_calls:
+                    tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                    cleaned_text = regular_content
+                    cleaned_thinking = sanitize_tool_call_markup(
+                        thinking_content, engine.tokenizer
+                    )
+                else:
+                    extraction = extract_tool_calls_with_thinking(
+                        thinking_content,
+                        regular_content,
+                        tokenizer=engine.tokenizer,
+                        tools=tools_for_template,
+                        finish_reason=output.finish_reason,
+                    )
+                    cleaned_text = extraction.cleaned_text
+                    tool_calls = extraction.tool_calls
+                    recovered, withheld_payload = _nonstream_recovery_text(
+                        extraction,
+                        regular_content,
+                        output,
+                        engine.tokenizer,
+                        tools_for_template,
+                        start_in_thinking=_chat_prompt_opens_thinking(
+                            engine, messages, chat_kwargs
+                        ),
+                    )
+                    if recovered is not None:
+                        cleaned_text = recovered
+                    elif failure := _tool_call_failure(
+                        extraction,
+                        withheld_payload=withheld_payload,
+                        finish_reason=output.finish_reason,
+                    ):
+                        raise _ToolCallGenerationError(failure["error"])
+                    cleaned_thinking = extraction.cleaned_thinking
 
             # Reverse Gemma 4 parameter renaming
             if tool_calls and "gemma" in (resolved_model or "").lower():
@@ -9717,11 +9902,20 @@ async def stream_responses_api(
             if output.new_text:
                 accumulated_text += output.new_text
 
-            if stream_content and output.new_text:
-                thinking_delta, content_delta = thinking_parser.feed(output.new_text)
+            output_parsed_channels = bool(getattr(output, "parsed_channels", False))
+            has_channel_deltas = output_parsed_channels and bool(
+                getattr(output, "reasoning_delta", None)
+                or getattr(output, "content_delta", None)
+            )
+            if stream_content and (output.new_text or has_channel_deltas):
+                if output_parsed_channels:
+                    thinking_delta = getattr(output, "reasoning_delta", None) or ""
+                    content_delta = getattr(output, "content_delta", None) or ""
+                else:
+                    thinking_delta, content_delta = thinking_parser.feed(output.new_text)
 
                 if thinking_delta:
-                    if thinking_filter:
+                    if thinking_filter and not output_parsed_channels:
                         thinking_delta = thinking_filter.feed(thinking_delta)
                     for ev in _emit_reasoning_delta(thinking_delta):
                         yield ev
@@ -9732,7 +9926,7 @@ async def stream_responses_api(
                             yield ev
                     for ev in _open_message():
                         yield ev
-                    if tool_filter:
+                    if tool_filter and not output_parsed_channels:
                         content_delta = tool_filter.feed(content_delta)
                     if content_delta:
                         message_deltas.append(content_delta)
@@ -9783,7 +9977,10 @@ async def stream_responses_api(
         await _aclose_async_iterator(engine_stream)
 
     # Flush remaining content from parsers
-    if stream_content:
+    last_parsed_channels = bool(
+        last_output is not None and getattr(last_output, "parsed_channels", False)
+    )
+    if stream_content and not last_parsed_channels:
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
             has_tool_calls=bool(last_output and last_output.tool_calls)
@@ -9847,9 +10044,53 @@ async def stream_responses_api(
     tool_failure = None
     parse_errors: tuple = ()
     cleaned_text = accumulated_text
+    authoritative_parser_tools = bool(
+        last_output is not None
+        and getattr(last_output, "authoritative_tool_calls", False)
+    )
     if last_output and last_output.tool_calls:
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
-        cleaned_text = ""
+        cleaned_text = (
+            (getattr(last_output, "content_text", None) or "")
+            if last_parsed_channels
+            else ""
+        )
+    elif last_parsed_channels and authoritative_parser_tools:
+        cleaned_thinking = (getattr(last_output, "reasoning_text", None) or "").strip()
+        cleaned_text = getattr(last_output, "content_text", None) or ""
+        if (
+            getattr(last_output, "tool_call_failed", False)
+            and last_output.finish_reason != "length"
+            and has_tools
+        ):
+            tool_failure = {
+                "error": {
+                    "message": "Malformed tool call payload detected by token-ID parser.",
+                    "type": "tool_call_error",
+                }
+            }
+        if not stream_content:
+            for ev in _emit_reasoning_delta(cleaned_thinking):
+                yield ev
+            if reasoning_opened and not reasoning_closed:
+                for ev in _close_reasoning():
+                    yield ev
+            if cleaned_text:
+                for ev in _open_message():
+                    yield ev
+                message_deltas.append(cleaned_text)
+                seq = stream_state.next_sequence()
+                yield format_sse_event(
+                    "response.output_text.delta",
+                    {
+                        "type": "response.output_text.delta",
+                        "item_id": msg_id,
+                        "output_index": msg_output_index,
+                        "content_index": 0,
+                        "delta": cleaned_text,
+                        "sequence_number": seq,
+                    },
+                )
     elif has_tools:
         thinking_content, regular_content = extract_thinking(
             accumulated_text,

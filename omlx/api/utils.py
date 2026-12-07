@@ -16,6 +16,9 @@ _NATIVE_REASONING_MODEL_TYPES = {
     "minimax_m3",
     "minimax_m3_vl",
     "qwen4_moe",
+    "qwen4_exp",
+    "qwen4_moe_text",
+    "qwen4_exp_text",
     "mimo_v2",
     "mimo_v2_flash",
     # Inkling's chat template renders history reasoning_content back into

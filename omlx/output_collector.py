@@ -135,11 +135,49 @@ class RequestOutputCollector:
         # Combine new tokens
         merged_new_token_ids = existing.new_token_ids + new.new_token_ids
         merged_new_text = existing.new_text + new.new_text
+        merged_parsed_channels = bool(existing.parsed_channels or new.parsed_channels)
+        if isinstance(existing.reasoning_delta, str) and isinstance(
+            new.reasoning_delta, str
+        ):
+            merged_reasoning_delta = existing.reasoning_delta + new.reasoning_delta
+        else:
+            merged_reasoning_delta = (
+                new.reasoning_delta
+                if new.reasoning_delta is not None
+                else existing.reasoning_delta
+            )
+        if isinstance(existing.content_delta, str) and isinstance(
+            new.content_delta, str
+        ):
+            merged_content_delta = existing.content_delta + new.content_delta
+        else:
+            merged_content_delta = (
+                new.content_delta
+                if new.content_delta is not None
+                else existing.content_delta
+            )
 
         return replace(
             new,
             new_token_ids=merged_new_token_ids,
             new_text=merged_new_text,
+            reasoning_delta=merged_reasoning_delta,
+            content_delta=merged_content_delta,
+            reasoning_text=(
+                new.reasoning_text
+                if new.reasoning_text is not None
+                else existing.reasoning_text
+            ),
+            content_text=(
+                new.content_text
+                if new.content_text is not None
+                else existing.content_text
+            ),
+            parsed_channels=merged_parsed_channels,
+            authoritative_tool_calls=bool(
+                existing.authoritative_tool_calls or new.authoritative_tool_calls
+            ),
+            tool_call_failed=bool(existing.tool_call_failed or new.tool_call_failed),
             generated_at=(
                 existing.generated_at
                 if existing.generated_at is not None
