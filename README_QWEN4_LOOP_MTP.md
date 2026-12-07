@@ -6,7 +6,7 @@ This branch (**`stereosurfer-qwen4-loop-mtp`**) packages StereoSurfer's complete
 
 ---
 
-## Included Patch Stack (`origin/main@546aa68` [includes merged `#6021` `ae58f5f7`] + 10 Feature/Fix Groups)
+## Included Patch Stack (`origin/main@546aa68` [includes merged `#6021` `ae58f5f7`] + 11 Feature/Fix Groups)
 
 1. **`df9b7e2`** ([`jundot/omlx#6015`](https://github.com/jundot/omlx/pull/6015), PR head `5efc370`): `affine4` / `affine8` KV cache quantization support on Qwen4 QSA layers, plus `batched_rows_attention` guard for `BatchQSAQuantizedKVCache`.
 2. **`1ba3a16`** ([`jundot/omlx#6023`](https://github.com/jundot/omlx/pull/6023)): Prefix-cache boundary tail promotion (`8.93×` faster repeat TTFT, `0 B` extra SSD on one-off prompts).
@@ -20,6 +20,7 @@ This branch (**`stereosurfer-qwen4-loop-mtp`**) packages StereoSurfer's complete
 8. **`1fcb906`**: **Consolidated M5 Max Metal 4 NAX Stack (`OMLX_QWEN4_M5_NAX_UNIFIED=1`, default ON)** — Expert-deduplicated MoE NAX verify (`arniwesth/omlx#1`), 3-launch NAX HC verify (`arniwesth/omlx#3`), leak-free batched-only GDN sigmoid mega-kernel (`batch * Hv >= 60`, `arniwesth/omlx#4/#5`), `>= 16384` sparse-only QSA NAX (`sparse_gqa_attention` + `sparse_gqa_attention_batched`, `arniwesth/omlx#4/#5`, `jundot/omlx#6049`), short MoE sorted QMV (`jundot/omlx#6032`), and pruned positive-only M5 row-exact tiles (`jundot/omlx#5943/#5956/#5935`).
 9. **`fa3ef6f..43cc84e`**: **Single-Resident Request-Level Dynamic Loop Depth (`T=1..T`) & Option B Depth-Namespaced Prefix Cache** — Per-request `loop_passes` / `loop_non_thinking_passes` / `reasoning_effort` routing with zero-overhead 40L fast path (`eff == 1`), mixed-batch `[1,2,3]` inactive-pass sanitization + surgical `ArraysCache` empty-slot safety, depth-namespaced Prefix Cache (`loop_passes:<T_eff>`) across Hot / Flat SSD V3 / Split-GDN SSD (`_inactive_loop_slot_range` with `VLMModelAdapter`), and `loop_passes`-isolated DFlash2 `_KeptContext`.
 10. **`6c92ac8..6dc239f`**: **Optional Thinking-Control Processors (`ThinkingBudgetProcessor` soft wrap-up / loop guard + `ThinkingPresencePenaltyProcessor`)** — Strictly opt-in / default-off (`thinking_soft_close=False`, `thinking_loop_ngram_size=0`, `thinking_presence_penalty=0.0`), full `DFlash2`/VLM-MTP snapshot/restore compatibility (`supports_vlm_mtp_processing`), wired in `SamplingParams`, `VLMBatchedEngine`, `BatchedEngine`, and `Scheduler`.
+11. **`2458542..1c6bdc1`** ([`stereosurfer/omlx#1`](https://github.com/stereosurfer/omlx/pull/1)): **Qwen4 Native Per-Segment Chat Encoder & Strict 6-Token-ID Output Parser (Item #3)** — Direct `TokenizedPrompt` emission (`im_start`, `im_end`, `think_open/close`, `tool_call_open/close`), `tiktoken` `Qwen4Tokenizer` anti-spoofing fix (`tokenize_segment(..., allow_special=...)`), all 5 Opus High §2.4 defensive hardening fixes, B1 `30/30` token-ID parity, B4 `988 passed`, B2/B3 live VLM/spoof/budget/prefix-cache GPU smoke verified (`b2_b3_gpu_smoke.json`), and §2.5 channel/parser limitations documented in PR #1.
 
 ---
 
@@ -167,5 +168,10 @@ Evaluated on fixed 72L (`56cb069` & `fc7503b` + `DFlash2` `b=4`) across the dete
 - **Opt-In Route B (`thinking_soft_close=True`, `loop_ngram_size=24`):** MMLU-Pro `31/40 (77.50%)` (`-36.2%` think tokens); LCB Hard `7/12 (58.33%)` (first-ever rescue of `arc191_d`, though `loop_ngram_size=24` prematurely cut `3313` at `10,604` tokens).
 - **Opt-In Route C (`<think>`-only `thinking_presence_penalty=0.6`, `budget=24000`):** Full `DFlash2` compatibility (`0` `BatchGenerator` fallbacks), LCB Hard `6/12 (50.00%)` (first-ever rescue of `arc194_d` in `9,456` tokens, while `0.6` under greedy decoding degraded long derivations; union across 72L control arms reached `11/12 = 91.67%`).
 - **Defaults Preserved:** All new knobs (`thinking_soft_close=False`, `thinking_loop_ngram_size=0`, `thinking_presence_penalty=0.0`) remain strictly opt-in / off by default in code (`loop_ngram_size=24` is **not** enabled by default; recommended opt-in deep-coding preset is `soft_only`).
+
+### 9. Public Experiment & Benchmark Archive (Not Merged)
+Archived as closed PRs on `stereosurfer/omlx` so negative/mixed M5 Max 35B evidence and Opus High root-cause analyses remain publicly logged without complicating `stereosurfer-qwen4-loop-mtp`:
+- **[`stereosurfer/omlx#2`](https://github.com/stereosurfer/omlx/pull/2) (`exp/dflash-draft-vocab` @ `a40ff67`):** DFlash2 Basalt-style draft vocabulary subsetting (`40,282` static + `1,024` dynamic). Warm M5 Max 35B end-to-end `-0.78%` to `-18.93%` (`+0.063 GiB` peak memory) due to dual `quantized_matmul` dispatch vs M5 Max overlapped full `lm_head`.
+- **[`stereosurfer/omlx#3`](https://github.com/stereosurfer/omlx/pull/3) (`exp/dflash-conf-lookup` @ `00deef5`):** DFlash2 per-step confidence truncation (`min_conf`) + prompt suffix lookup. Mixed at `c=1` (`prose_reason +7.1%..+22.7%`, warm mean `-1.8%..-4.5%`) and severe `c=4` regression (`-10.1%..-48.0%`) due to shared-window clamping, unfused greedy+conf loop, host `.tolist()` barrier, and replacing native `context_copy`; `suffix_lookup` regressed `-8.4%..-14.8%` at `c=1`.
 
 > **Disclosures:** Benchmarks above ran on a 4-bit uncensored checkpoint (`dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp`) rather than upstream FP8 weights. The 183-task accuracy table ran at default `loop_cd_omega=0.0`, while optional `LoopCD-Hidden` (`ω=0.15`) runtime control is implemented in `1eee2b7` and evaluated above.
