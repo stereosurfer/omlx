@@ -759,11 +759,16 @@ def _get_hf_segment_backends(raw_tokenizer: Any) -> tuple[Any, Any] | None:
     return pair
 
 
-def _encode_supports_split_special(encode_fn: Any) -> bool:
+def _callable_supports_kwarg(fn: Any, kwarg: str) -> bool:
     try:
-        return "split_special_tokens" in inspect.signature(encode_fn).parameters
+        return kwarg in inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
+
+
+def _append_encoded_ids(ids: list[int], encoded: Any) -> None:
+    raw_ids = encoded.ids if hasattr(encoded, "ids") else encoded
+    ids.extend(int(t) for t in raw_ids)
 
 
 def encode_qwen4_segments(
@@ -771,9 +776,21 @@ def encode_qwen4_segments(
 ) -> list[int]:
     """Encode segments independently so data segments cannot spoof or BPE-merge."""
     raw = unwrap_tokenizer(tokenizer)
-    hf_pair = _get_hf_segment_backends(raw)
     ids: list[int] = []
 
+    tokenize_seg = getattr(raw, "tokenize_segment", None) or getattr(
+        tokenizer, "tokenize_segment", None
+    )
+    if callable(tokenize_seg) and _callable_supports_kwarg(tokenize_seg, "allow_special"):
+        for seg in segments:
+            if not seg.text:
+                continue
+            _append_encoded_ids(
+                ids, tokenize_seg(seg.text, allow_special=seg.allow_special)
+            )
+        return ids
+
+    hf_pair = _get_hf_segment_backends(raw)
     if hf_pair is not None:
         special_backend, data_backend = hf_pair
         for seg in segments:
@@ -781,17 +798,22 @@ def encode_qwen4_segments(
                 continue
             backend = special_backend if seg.allow_special else data_backend
             enc = backend.encode(seg.text, add_special_tokens=False)
-            ids.extend(int(t) for t in enc.ids)
+            _append_encoded_ids(ids, enc)
         return ids
 
     encode_fn = getattr(raw, "encode", None)
     if not callable(encode_fn):
         raise ValueError("Tokenizer does not expose encode()")
-    has_split = _encode_supports_split_special(encode_fn)
+    has_allow_special_tokens = _callable_supports_kwarg(
+        encode_fn, "allow_special_tokens"
+    )
+    has_split = _callable_supports_kwarg(encode_fn, "split_special_tokens")
     for seg in segments:
         if not seg.text:
             continue
-        if seg.allow_special:
+        if has_allow_special_tokens:
+            encoded = encode_fn(seg.text, allow_special_tokens=seg.allow_special)
+        elif seg.allow_special:
             encoded = encode_fn(seg.text, add_special_tokens=False)
         elif has_split:
             encoded = encode_fn(
@@ -799,10 +821,7 @@ def encode_qwen4_segments(
             )
         else:
             encoded = encode_fn(seg.text, add_special_tokens=False)
-        if hasattr(encoded, "ids"):
-            ids.extend(int(t) for t in encoded.ids)
-        else:
-            ids.extend(int(t) for t in encoded)
+        _append_encoded_ids(ids, encoded)
     return ids
 
 
