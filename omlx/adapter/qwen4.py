@@ -16,10 +16,12 @@ from __future__ import annotations
 import copy
 import inspect
 import json
+import logging
 import re
 import threading
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, ClassVar, Literal, TypeAlias
 from weakref import WeakKeyDictionary
 
@@ -74,6 +76,8 @@ _XML_FUNCTION_RE = re.compile(
 
 _SEGMENT_BACKEND_LOCK = threading.Lock()
 _SEGMENT_BACKEND_CACHE: WeakKeyDictionary[Any, tuple[Any, Any]] = WeakKeyDictionary()
+_FAIL_OPEN_WARNED_TYPES: set[type] = set()
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -807,12 +811,20 @@ def encode_qwen4_segments(
     has_allow_special_tokens = _callable_supports_kwarg(
         encode_fn, "allow_special_tokens"
     )
+    has_add_special = _callable_supports_kwarg(encode_fn, "add_special_tokens")
     has_split = _callable_supports_kwarg(encode_fn, "split_special_tokens")
     for seg in segments:
         if not seg.text:
             continue
         if has_allow_special_tokens:
-            encoded = encode_fn(seg.text, allow_special_tokens=seg.allow_special)
+            if has_add_special:
+                encoded = encode_fn(
+                    seg.text,
+                    add_special_tokens=False,
+                    allow_special_tokens=seg.allow_special,
+                )
+            else:
+                encoded = encode_fn(seg.text, allow_special_tokens=seg.allow_special)
         elif seg.allow_special:
             encoded = encode_fn(seg.text, add_special_tokens=False)
         elif has_split:
@@ -820,6 +832,15 @@ def encode_qwen4_segments(
                 seg.text, add_special_tokens=False, split_special_tokens=True
             )
         else:
+            raw_type = type(raw)
+            if raw_type not in _FAIL_OPEN_WARNED_TYPES:
+                _FAIL_OPEN_WARNED_TYPES.add(raw_type)
+                logger.warning(
+                    "Tokenizer %s lacks tokenize_segment, HF segment backend, "
+                    "allow_special_tokens, and split_special_tokens; data segments "
+                    "fall back to encode(..., add_special_tokens=False)",
+                    raw_type.__name__,
+                )
             encoded = encode_fn(seg.text, add_special_tokens=False)
         _append_encoded_ids(ids, encoded)
     return ids
@@ -832,7 +853,9 @@ def _coerce_reasoning_kwargs(
     merged: dict[str, Any] = {}
     if isinstance(chat_kwargs, dict):
         merged.update(chat_kwargs)
-    merged.update(kwargs)
+    for k, v in kwargs.items():
+        if v is not None or k not in merged:
+            merged[k] = v
 
     enable_thinking = merged.get("enable_thinking")
     reasoning_effort = merged.get("reasoning_effort")
@@ -1048,14 +1071,19 @@ class Qwen4OutputParserSession:
         tokenizer: Any,
         token_ids: Qwen4SpecialTokens,
         tools: list[dict[str, Any]] | None = None,
+        *,
+        model_path: str | Path | None = None,
     ) -> None:
         self._tokenizer = tokenizer
         self._token_ids = token_ids
         self._tools = tools
         try:
-            self._detokenizer = create_streaming_detokenizer(tokenizer)
+            detok = create_streaming_detokenizer(tokenizer, model_path=model_path)
         except Exception:
-            self._detokenizer = _FallbackDetokenizer(tokenizer)
+            detok = None
+        self._detokenizer = (
+            detok if detok is not None else _FallbackDetokenizer(tokenizer)
+        )
 
         self._state: str = "content"  # "content" | "thinking" | "tool_call" | "stopped"
         self._reasoning_chunks: list[str] = []
