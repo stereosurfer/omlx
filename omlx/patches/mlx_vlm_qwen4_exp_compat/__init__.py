@@ -69,42 +69,60 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
 
 
 def _patch_vlm_arrays_cache_empty_ops() -> None:
-    """Make stock ``mlx_vlm`` ``ArraysCache`` safe when unused slots remain ``None``.
+    """Make ``ArraysCache`` safe when unused reduced-depth slots remain ``None``.
 
-    Request-level reduced loop depth leaves ``core_caches[1..2]`` untouched on
-    ``T=1`` / ``T=2`` rows. Patching the stock class in place preserves exact-type
-    checks in speculative rollback while guarding ``extract`` and ``extend``
-    against empty ``None`` slots.
+    Request-level reduced loop depth leaves ``core_caches[max_p:]`` untouched
+    (all ``None``). Patch only the empty-slot edge cases while delegating
+    normal non-empty calls directly to the original implementation.
     """
-    from mlx_vlm.models.cache import ArraysCache
+    candidates = []
+    try:
+        from mlx_vlm.models.cache import ArraysCache as _VlmArraysCache
 
-    if not getattr(ArraysCache.extract, "_omlx_empty_slot_safe", False):
+        candidates.append(_VlmArraysCache)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from mlx_lm.models.cache import ArraysCache as _LmArraysCache
 
-        def extract(self, idx):
-            cache = type(self)(len(self.cache))
-            cache.cache = [
-                c[idx : idx + 1] if c is not None else None for c in self.cache
-            ]
-            return cache
+        if _LmArraysCache not in candidates:
+            candidates.append(_LmArraysCache)
+    except Exception:  # noqa: BLE001
+        pass
 
-        extract._omlx_empty_slot_safe = True
-        ArraysCache.extract = extract
+    for cache_cls in candidates:
+        orig_extract = cache_cls.extract
+        if not getattr(orig_extract, "_omlx_empty_slot_safe", False):
 
-    orig_extend = ArraysCache.extend
-    if not getattr(orig_extend, "_omlx_empty_slot_safe", False):
+            def extract(self, idx, _orig=orig_extract, _base_cls=cache_cls):
+                if all(c is not None for c in self.cache):
+                    return _orig(self, idx)
+                target_cls = type(self) if type(self) is _base_cls else _base_cls
+                cache = target_cls(len(self.cache))
+                cache.cache = [
+                    c[idx : idx + 1] if c is not None else None for c in self.cache
+                ]
+                return cache
 
-        def extend(self, other):
-            total_batch = self.batch_size + other.batch_size
-            orig_extend(self, other)
-            if (
-                all(c is None for c in self.cache)
-                and self._left_padding is None
-                and self._lengths is None
-            ):
-                self.left_padding = mx.zeros((total_batch,), dtype=mx.int32)
+            extract._omlx_empty_slot_safe = True
+            cache_cls.extract = extract
 
-        extend._omlx_empty_slot_safe = True
-        ArraysCache.extend = extend
+        orig_extend = cache_cls.extend
+        if not getattr(orig_extend, "_omlx_empty_slot_safe", False):
+
+            def extend(self, other, _orig=orig_extend):
+                total_batch = self.batch_size + other.batch_size
+                _orig(self, other)
+                if (
+                    total_batch > 1
+                    and all(c is None for c in self.cache)
+                    and getattr(self, "left_padding", None) is None
+                    and getattr(self, "lengths", None) is None
+                ):
+                    self.left_padding = mx.zeros((total_batch,), dtype=mx.int32)
+
+            extend._omlx_empty_slot_safe = True
+            cache_cls.extend = extend
 
 
 def _patch_model_file_bypass() -> None:
