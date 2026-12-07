@@ -323,3 +323,68 @@ def test_sampling_params_thinking_controls_default_off():
     req.needs_think_prefix = True
     _, procs = sched._build_sampler_and_processors(req.sampling_params, req)
     assert procs == []
+
+
+def test_server_thinking_control_kwargs_resolution(monkeypatch):
+    from types import SimpleNamespace
+
+    from omlx import server
+    from omlx.api.anthropic_models import MessagesRequest
+    from omlx.api.openai_models import ChatCompletionRequest, CompletionRequest
+    from omlx.api.responses_models import ResponsesRequest
+    from omlx.model_profiles import MODEL_SPECIFIC_PROFILE_FIELDS
+    from omlx.model_settings import ModelSettings
+
+    for key in (
+        "thinking_soft_close",
+        "thinking_soft_prompt",
+        "thinking_soft_grace_tokens",
+        "thinking_loop_ngram_size",
+        "thinking_loop_max_repeats",
+        "thinking_presence_penalty",
+    ):
+        assert key in MODEL_SPECIFIC_PROFILE_FIELDS
+
+    for req_obj in (
+        ChatCompletionRequest(model="m", messages=[{"role": "user", "content": "hi"}]),
+        CompletionRequest(model="m", prompt="hi"),
+        MessagesRequest(
+            model="m",
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+        ),
+        ResponsesRequest(model="m", input="hi"),
+    ):
+        assert getattr(req_obj, "thinking_soft_close") is None
+
+    monkeypatch.setattr(server, "get_model_settings_for_request", lambda _m: None)
+    assert server._thinking_control_kwargs(SimpleNamespace(), "m") == {}
+
+    ms = ModelSettings(
+        thinking_soft_close=True,
+        thinking_soft_grace_tokens=384,
+        thinking_presence_penalty=0.15,
+    )
+    monkeypatch.setattr(server, "get_model_settings_for_request", lambda _m: ms)
+    resolved = server._thinking_control_kwargs(SimpleNamespace(), "m")
+    assert resolved == {
+        "thinking_soft_close": True,
+        "thinking_soft_grace_tokens": 384,
+        "thinking_presence_penalty": 0.15,
+    }
+
+    req_override = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        thinking_soft_close=False,
+        thinking_soft_grace_tokens=128,
+        thinking_loop_ngram_size=24,
+        thinking_loop_max_repeats=4,
+        thinking_presence_penalty=0.0,
+    )
+    resolved_override = server._thinking_control_kwargs(req_override, "m")
+    assert resolved_override == {
+        "thinking_soft_grace_tokens": 128,
+        "thinking_loop_ngram_size": 24,
+        "thinking_loop_max_repeats": 4,
+    }
