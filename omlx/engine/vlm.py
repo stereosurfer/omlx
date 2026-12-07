@@ -422,7 +422,10 @@ def _apply_qwen4_moe_reasoning_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
 ) -> None:
-    if model_type != "qwen4_moe":
+    if not is_qwen4_exp_model_type(model_type) and model_type not in (
+        "qwen4_moe_text",
+        "qwen4_exp_text",
+    ):
         return
     effort = template_kwargs.get("reasoning_effort")
     if not isinstance(effort, str):
@@ -2391,7 +2394,9 @@ class VLMBatchedEngine(BaseEngine):
         self._vlm_model, self._processor = await loop.run_in_executor(
             get_mlx_executor(), _load_vlm_sync
         )
-        if self.model_type == "qwen4_moe":
+        from ..adapter.qwen4 import is_qwen4_model
+
+        if is_qwen4_model(self._model_name, {"model_type": self.model_type}):
             install_segment_chat(self._processor)
 
         from ..models.vlm import restore_bonsai_quantized_modules
@@ -2784,6 +2789,10 @@ class VLMBatchedEngine(BaseEngine):
             raise RuntimeError(
                 f"VLM processor for {self._model_name} did not provide a usable tokenizer"
             )
+        from ..adapter.qwen4 import is_qwen4_model
+
+        if is_qwen4_model(self._model_name, {"model_type": self.model_type}):
+            install_segment_chat(self._processor, self._tokenizer)
         self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
         self._literal_media_pattern = _literal_media_token_pattern(
             self._processor, self._tokenizer, self.model_type
@@ -4179,7 +4188,12 @@ class VLMBatchedEngine(BaseEngine):
             marker = vs_tok + it_tok + ve_tok
             # Manual expansion is only equivalent to the processor when every
             # placeholder in the prompt is the canonical marker triple.
-            if prompt.count(marker) != len(images):
+            marker_count = (
+                sum(1 for t in prompt.token_ids if t == it_id)
+                if isinstance(prompt, TokenizedPrompt)
+                else prompt.count(marker)
+            )
+            if marker_count != len(images):
                 return None
 
             per_hashes = compute_per_image_hashes(images)
@@ -5311,8 +5325,14 @@ class VLMBatchedEngine(BaseEngine):
                     tokenize=False,
                     add_generation_prompt=True,
                 )
-                full_tokens = len(prompt)
-                non_system_tokens = len(self._tokenizer.encode(non_system_prompt))
+                prompt_ids = getattr(prompt, "token_ids", None)
+                full_tokens = len(prompt_ids) if prompt_ids is not None else len(prompt)
+                non_system_ids = getattr(non_system_prompt, "token_ids", None)
+                non_system_tokens = (
+                    len(non_system_ids)
+                    if non_system_ids is not None
+                    else len(self._tokenizer.encode(non_system_prompt))
+                )
                 system_end = full_tokens - non_system_tokens
                 if system_end > 0:
                     kwargs["specprefill_system_end"] = system_end
@@ -5446,7 +5466,12 @@ class VLMBatchedEngine(BaseEngine):
             **specprefill_kwargs,
         )
 
-        text = clean_special_tokens(output.output_text, self._tokenizer)
+        parsed_channels = bool(getattr(output, "parsed_channels", False))
+        text = (
+            output.output_text
+            if parsed_channels
+            else clean_special_tokens(output.output_text, self._tokenizer)
+        )
 
         return GenerationOutput(
             text=text,
@@ -5454,6 +5479,15 @@ class VLMBatchedEngine(BaseEngine):
             completion_tokens=output.completion_tokens,
             finish_reason=output.finish_reason,
             tool_calls=output.tool_calls,
+            tool_call_failed=bool(getattr(output, "tool_call_failed", False)),
+            reasoning_delta=getattr(output, "reasoning_delta", None),
+            content_delta=getattr(output, "content_delta", None),
+            reasoning_text=getattr(output, "reasoning_text", None),
+            content_text=getattr(output, "content_text", None),
+            parsed_channels=parsed_channels,
+            authoritative_tool_calls=bool(
+                getattr(output, "authoritative_tool_calls", False)
+            ),
             logprobs=output.logprobs,
             cached_tokens=output.cached_tokens,
             first_token_at=output.first_token_at,
@@ -5597,7 +5631,12 @@ class VLMBatchedEngine(BaseEngine):
         finished_normally = False
         try:
             async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text, self._tokenizer)
+                parsed_channels = bool(getattr(output, "parsed_channels", False))
+                text = (
+                    output.output_text
+                    if parsed_channels
+                    else clean_special_tokens(output.output_text, self._tokenizer)
+                )
 
                 if output.finished:
                     finished_normally = True
@@ -5610,6 +5649,15 @@ class VLMBatchedEngine(BaseEngine):
                     finished=output.finished,
                     finish_reason=output.finish_reason,
                     tool_calls=output.tool_calls,
+                    tool_call_failed=bool(getattr(output, "tool_call_failed", False)),
+                    reasoning_delta=getattr(output, "reasoning_delta", None),
+                    content_delta=getattr(output, "content_delta", None),
+                    reasoning_text=getattr(output, "reasoning_text", None),
+                    content_text=getattr(output, "content_text", None),
+                    parsed_channels=parsed_channels,
+                    authoritative_tool_calls=bool(
+                        getattr(output, "authoritative_tool_calls", False)
+                    ),
                     logprobs=output.logprobs,
                     cached_tokens=output.cached_tokens,
                     generated_at=getattr(output, "generated_at", None),
@@ -5837,10 +5885,14 @@ class VLMBatchedEngine(BaseEngine):
             # the real chat path surface the same error through the existing
             # handler chain.
             try:
-                encoded = self._tokenizer.encode(prompt)
-                if guard is not None:
-                    encoded = guard.restore_ids(encoded)
-                num_tokens = len(encoded)
+                prompt_ids = getattr(prompt, "token_ids", None)
+                if prompt_ids is not None:
+                    num_tokens = len(prompt_ids)
+                else:
+                    encoded = self._tokenizer.encode(prompt)
+                    if guard is not None:
+                        encoded = guard.restore_ids(encoded)
+                    num_tokens = len(encoded)
             except Exception as e:
                 logger.warning(
                     "VLMBatchedEngine.preflight_chat: tokenizer.encode raised "

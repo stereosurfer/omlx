@@ -376,6 +376,11 @@ class BatchedEngine(BaseEngine):
         # this tokenizer. Repair it here only for MiMo-format templates (#4933).
         if is_mimo_tool_template(getattr(self._tokenizer, "chat_template", None)):
             repair_tool_parser(self._tokenizer)
+        from ..adapter.qwen4 import is_qwen4_model
+        from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
+
+        if is_qwen4_model(self._model_name, {"model_type": self.model_type}):
+            install_segment_chat(None, self._tokenizer)
         self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
 
         # Apply post-load transforms (e.g., IndexCache for DSA models)
@@ -1110,6 +1115,9 @@ class BatchedEngine(BaseEngine):
             is_partial=is_partial,
             add_generation_prompt=add_generation_prompt,
         )
+        prompt_ids = getattr(prompt, "token_ids", None)
+        if prompt_ids is not None:
+            return prompt, list(prompt_ids)
         if add_special_tokens is None:
             return prompt, encode_prompt(
                 self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
@@ -1172,12 +1180,22 @@ class BatchedEngine(BaseEngine):
                 non_system_prompt = self._apply_chat_template(
                     non_system, template_tools, chat_template_kwargs=ct_kwargs
                 )
+                prompt_ids = getattr(prompt, "token_ids", None)
                 full_tokens = (
                     full_prompt_token_count
                     if full_prompt_token_count is not None
-                    else len(self._tokenizer.encode(prompt))
+                    else (
+                        len(prompt_ids)
+                        if prompt_ids is not None
+                        else len(self._tokenizer.encode(prompt))
+                    )
                 )
-                non_system_tokens = len(self._tokenizer.encode(non_system_prompt))
+                non_system_ids = getattr(non_system_prompt, "token_ids", None)
+                non_system_tokens = (
+                    len(non_system_ids)
+                    if non_system_ids is not None
+                    else len(self._tokenizer.encode(non_system_prompt))
+                )
                 system_end = full_tokens - non_system_tokens
                 if system_end > 0:
                     kwargs["specprefill_system_end"] = system_end
@@ -1291,7 +1309,12 @@ class BatchedEngine(BaseEngine):
             **specprefill_kwargs,
         )
 
-        text = clean_special_tokens(output.output_text, self._tokenizer)
+        parsed_channels = bool(getattr(output, "parsed_channels", False))
+        text = (
+            output.output_text
+            if parsed_channels
+            else clean_special_tokens(output.output_text, self._tokenizer)
+        )
 
         return GenerationOutput(
             text=text,
@@ -1299,6 +1322,15 @@ class BatchedEngine(BaseEngine):
             completion_tokens=output.completion_tokens,
             finish_reason=output.finish_reason,
             tool_calls=output.tool_calls,
+            tool_call_failed=bool(getattr(output, "tool_call_failed", False)),
+            reasoning_delta=getattr(output, "reasoning_delta", None),
+            content_delta=getattr(output, "content_delta", None),
+            reasoning_text=getattr(output, "reasoning_text", None),
+            content_text=getattr(output, "content_text", None),
+            parsed_channels=parsed_channels,
+            authoritative_tool_calls=bool(
+                getattr(output, "authoritative_tool_calls", False)
+            ),
             logprobs=output.logprobs,
             cached_tokens=output.cached_tokens,
             first_token_at=output.first_token_at,
@@ -1409,7 +1441,12 @@ class BatchedEngine(BaseEngine):
         finished_normally = False
         try:
             async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text, self._tokenizer)
+                parsed_channels = bool(getattr(output, "parsed_channels", False))
+                text = (
+                    output.output_text
+                    if parsed_channels
+                    else clean_special_tokens(output.output_text, self._tokenizer)
+                )
 
                 # Set finished_normally BEFORE yield, because the consumer
                 # may stop iterating after receiving the final output,
@@ -1426,6 +1463,15 @@ class BatchedEngine(BaseEngine):
                     finished=output.finished,
                     finish_reason=output.finish_reason,
                     tool_calls=output.tool_calls,
+                    tool_call_failed=bool(getattr(output, "tool_call_failed", False)),
+                    reasoning_delta=getattr(output, "reasoning_delta", None),
+                    content_delta=getattr(output, "content_delta", None),
+                    reasoning_text=getattr(output, "reasoning_text", None),
+                    content_text=getattr(output, "content_text", None),
+                    parsed_channels=parsed_channels,
+                    authoritative_tool_calls=bool(
+                        getattr(output, "authoritative_tool_calls", False)
+                    ),
                     logprobs=output.logprobs,
                     cached_tokens=output.cached_tokens,
                     generated_at=getattr(output, "generated_at", None),
@@ -1590,7 +1636,12 @@ class BatchedEngine(BaseEngine):
             # Standalone preflight keeps tokenizer failures for the real chat
             # path to surface through its existing error handler.
             try:
-                num_tokens = len(self._tokenizer.encode(prompt))
+                prompt_ids = getattr(prompt, "token_ids", None)
+                num_tokens = (
+                    len(prompt_ids)
+                    if prompt_ids is not None
+                    else len(self._tokenizer.encode(prompt))
+                )
             except Exception as e:
                 logger.warning(
                     "BatchedEngine.preflight_chat: tokenizer.encode raised %s; "
