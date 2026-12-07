@@ -332,7 +332,7 @@ def test_server_thinking_control_kwargs_resolution(monkeypatch):
     from omlx.api.anthropic_models import MessagesRequest
     from omlx.api.openai_models import ChatCompletionRequest, CompletionRequest
     from omlx.api.responses_models import ResponsesRequest
-    from omlx.model_profiles import MODEL_SPECIFIC_PROFILE_FIELDS
+    from omlx.model_profiles import UNIVERSAL_PROFILE_FIELDS
     from omlx.model_settings import ModelSettings
 
     for key in (
@@ -343,7 +343,7 @@ def test_server_thinking_control_kwargs_resolution(monkeypatch):
         "thinking_loop_max_repeats",
         "thinking_presence_penalty",
     ):
-        assert key in MODEL_SPECIFIC_PROFILE_FIELDS
+        assert key in UNIVERSAL_PROFILE_FIELDS
 
     for req_obj in (
         ChatCompletionRequest(model="m", messages=[{"role": "user", "content": "hi"}]),
@@ -388,3 +388,33 @@ def test_server_thinking_control_kwargs_resolution(monkeypatch):
         "thinking_loop_ngram_size": 24,
         "thinking_loop_max_repeats": 4,
     }
+
+
+def test_exposed_profile_forwards_thinking_controls_and_loop_passes(tmp_path):
+    from omlx.model_settings import ModelSettings, ModelSettingsManager
+
+    mgr = ModelSettingsManager(tmp_path)
+    model_id = "Qwen4-35B-A3B-Uncensored-oQ4e-loop72"
+    mgr.set_settings(model_id, ModelSettings())
+    mgr.save_profile(
+        model_id,
+        "q4-fast",
+        "Q4 Fast",
+        "Test profile",
+        {
+            "thinking_soft_close": True,
+            "thinking_soft_grace_tokens": 384,
+            "thinking_presence_penalty": 0.15,
+            "loop_passes": 1,
+            "loop_non_thinking_passes": 1,
+        },
+        expose_as_model=True,
+        api_name="q4-fast",
+    )
+
+    resolved = mgr.get_settings_for_request(f"{model_id}:q4-fast")
+    assert resolved.thinking_soft_close is True
+    assert resolved.thinking_soft_grace_tokens == 384
+    assert resolved.thinking_presence_penalty == 0.15
+    assert resolved.loop_passes == 1
+    assert resolved.loop_non_thinking_passes == 1
