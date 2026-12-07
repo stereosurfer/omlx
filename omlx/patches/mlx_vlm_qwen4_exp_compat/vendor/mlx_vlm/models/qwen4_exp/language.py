@@ -558,11 +558,13 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     step = 8192
     geometric_growth = True
     _loop_cd_thinking: bool | None = None
+    _loop_passes: int | None = None
 
     def __init__(self):
         super().__init__()
         self._init_indexer_cache()
         self._loop_cd_thinking = None
+        self._loop_passes = None
 
     @property
     def state(self):
@@ -591,6 +593,7 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     def extract(self, idx):
         cache = QSAKVCache()
         cache._loop_cd_thinking = self._loop_cd_thinking
+        cache._loop_passes = self._loop_passes
         if self.keys is not None:
             cache.keys = mx.contiguous(
                 self.keys[idx : idx + 1, :, : self.offset, :]
@@ -630,6 +633,7 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         batch = BatchQSAKVCache(left_padding)
         padding = mx.array(left_padding)
         batch._loop_cd_thinking = [self._loop_cd_thinking] * int(padding.size)
+        batch._loop_passes = [self._loop_passes] * int(padding.size)
         if self.empty() and self.index_keys is None:
             return batch
         if padding.size != 1:
@@ -725,6 +729,7 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     def to_quantized(self, group_size: int = 64, bits: int = 4):
         cache = QSAQuantizedKVCache(group_size=group_size, bits=bits)
         cache._loop_cd_thinking = self._loop_cd_thinking
+        cache._loop_passes = self._loop_passes
         if self.keys is None and self.index_keys is None:
             return cache
         base = super().to_quantized(group_size=group_size, bits=bits)
@@ -848,6 +853,7 @@ class BatchQSAKVCache:
         self.index_position_ids = None
         self.index_offset = 0
         self._loop_cd_thinking: list[bool | None] | None = None
+        self._loop_passes: list[int | None] | None = None
 
     def _has_qsa_tails(self) -> Optional[list[int]]:
         t = self._qsa_tail
@@ -1289,6 +1295,9 @@ class BatchQSAKVCache:
         flags = getattr(self, "_loop_cd_thinking", None)
         if flags is not None:
             self._loop_cd_thinking = [flags[row] for row in kept]
+        passes = getattr(self, "_loop_passes", None)
+        if passes is not None:
+            self._loop_passes = [passes[row] for row in kept]
         if self.index_keys is None:
             return
         keys, positions = self.index_keys, self.index_position_ids
@@ -1420,6 +1429,14 @@ class BatchQSAKVCache:
             ) + (
                 list(other_flags) if other_flags is not None else [None] * other_bs
             )
+        self_passes = getattr(self, "_loop_passes", None)
+        other_passes = getattr(other, "_loop_passes", None)
+        if self_passes is not None or other_passes is not None:
+            self._loop_passes = (
+                list(self_passes) if self_passes is not None else [None] * self_bs
+            ) + (
+                list(other_passes) if other_passes is not None else [None] * other_bs
+            )
 
         if sample_keys is None or sample_positions is None:
             self.kv_cache.extend(other.kv_cache)
@@ -1475,6 +1492,12 @@ class BatchQSAKVCache:
             norm_idx = idx + batch_size if idx < 0 else idx
             if 0 <= norm_idx < batch_size:
                 cache._loop_cd_thinking = flags[norm_idx]
+        passes = getattr(self, "_loop_passes", None)
+        if passes is not None:
+            batch_size = len(passes)
+            norm_idx = idx + batch_size if idx < 0 else idx
+            if 0 <= norm_idx < batch_size:
+                cache._loop_passes = passes[norm_idx]
         base = self.kv_cache.extract(idx)
         cache.keys, cache.values, cache.offset = base.keys, base.values, base.offset
         # Caller-sized copy, as in QSAKVCache.extract: its first append rounds
@@ -1545,6 +1568,11 @@ class BatchQSAKVCache:
                         for row_idx, empty_row in enumerate(empty_rows):
                             if row_idx < len(flags):
                                 empty_row._loop_cd_thinking = flags[row_idx]
+                    passes = getattr(cache, "_loop_passes", None)
+                    if passes is not None:
+                        for row_idx, empty_row in enumerate(empty_rows):
+                            if row_idx < len(passes):
+                                empty_row._loop_passes = passes[row_idx]
                     rows.extend(empty_rows)
                 else:
                     rows.extend(cache.extract(idx) for idx in range(batch_size))
@@ -1593,6 +1621,9 @@ class BatchQSAKVCache:
         row_flags = [getattr(row, "_loop_cd_thinking", None) for row in rows]
         if any(flag is not None for flag in row_flags):
             out._loop_cd_thinking = row_flags
+        row_passes = [getattr(row, "_loop_passes", None) for row in rows]
+        if any(rp is not None for rp in row_passes):
+            out._loop_passes = row_passes
         sample = next((row for row in rows if row.index_keys is not None), None)
         if sample is None:
             return out
@@ -1751,11 +1782,13 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
     step = 8192
     geometric_growth = True
     _loop_cd_thinking: bool | None = None
+    _loop_passes: int | None = None
 
     def __init__(self, group_size: int = 64, bits: int = 8):
         super().__init__(group_size=group_size, bits=bits)
         self._init_indexer_cache()
         self._loop_cd_thinking = None
+        self._loop_passes = None
 
     def to_batch(self, left_padding):
         """Convert a singleton quantized QSA cache without dropping indexer state."""
@@ -1765,6 +1798,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
         )
         padding = mx.array(left_padding)
         batch._loop_cd_thinking = [self._loop_cd_thinking] * int(padding.size)
+        batch._loop_passes = [self._loop_passes] * int(padding.size)
         if self.empty() and self.index_keys is None:
             return batch
         if padding.size != 1:
@@ -1868,6 +1902,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
     def extract(self, idx):
         cache = QSAQuantizedKVCache(self.group_size, self.bits)
         cache._loop_cd_thinking = self._loop_cd_thinking
+        cache._loop_passes = self._loop_passes
         if self.keys is not None:
             cache.keys = tuple(
                 mx.contiguous(x[idx : idx + 1, :, : self.offset, :])
@@ -1923,6 +1958,7 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
         self.index_position_ids = None
         self.index_offset = 0
         self._loop_cd_thinking: list[bool | None] | None = None
+        self._loop_passes: list[int | None] | None = None
 
     @property
     def group_size(self) -> int:
@@ -1997,6 +2033,9 @@ _GATHERED_BATCH_MAX_QUERY = 16
 # forward never feeds prompt priming.
 _MTP_ONE_ROW_STEP: ContextVar[bool] = ContextVar(
     "omlx_qwen4_mtp_one_row_step", default=False
+)
+_REQUEST_LOOP_PASSES: ContextVar[Any] = ContextVar(
+    "omlx_qwen4_request_loop_passes", default=None
 )
 
 
@@ -6626,6 +6665,84 @@ class Qwen4ExpModel(nn.Module):
             return True
         return None
 
+    def _resolve_loop_passes(
+        self,
+        cache: list[Any] | None,
+        batch_size: int,
+        loop_passes: int | list[int] | tuple[int, ...] | mx.array | None = None,
+    ) -> int | list[int]:
+        T = int(self.loop.num_passes)
+
+        def _clamp(val: Any) -> int:
+            if val is None:
+                return T
+            if isinstance(val, bool):
+                raise ValueError(f"loop_passes cannot be bool, got {val!r}")
+            return max(1, min(int(val), T))
+
+        if loop_passes is None:
+            loop_passes = _REQUEST_LOOP_PASSES.get()
+        if loop_passes is not None:
+            if isinstance(loop_passes, int):
+                return _clamp(loop_passes)
+            if isinstance(loop_passes, mx.array):
+                vals = [_clamp(v) for v in loop_passes.reshape(-1).tolist()]
+            elif isinstance(loop_passes, (list, tuple)):
+                vals = [_clamp(v) for v in loop_passes]
+            else:
+                raise ValueError(f"Unsupported loop_passes value: {loop_passes!r}")
+            if not vals:
+                return T
+            if len(set(vals)) == 1:
+                return vals[0]
+            if len(vals) == batch_size:
+                return vals
+            return T
+
+        if not cache:
+            return T
+        carrier = next(
+            (c for c in cache if c is not None and hasattr(c, "_loop_passes")),
+            None,
+        )
+        if carrier is None:
+            return T
+        raw = getattr(carrier, "_loop_passes", None)
+        if raw is None:
+            return T
+        if isinstance(raw, int):
+            return _clamp(raw)
+        if isinstance(raw, list):
+            vals = [_clamp(v) for v in raw]
+            if not vals:
+                return T
+            if len(set(vals)) == 1:
+                return vals[0]
+            if len(vals) == batch_size:
+                return vals
+            return T
+        return T
+
+    def _active_loop_caches(
+        self,
+        cache: list[Any] | None,
+        batch_size: int,
+        loop_passes: int | list[int] | tuple[int, ...] | mx.array | None = None,
+    ) -> list[Any] | None:
+        if self.loop is None or not cache:
+            return cache
+        cs, ce, T = self.loop.core_start, self.loop.core_end, self.loop.num_passes
+        n_core = ce - cs
+        n_coda = len(self.layers) - ce
+        n_cache = cs + T * n_core + n_coda
+        if len(cache) < n_cache:
+            return cache
+        eff = self._resolve_loop_passes(cache, batch_size, loop_passes)
+        max_p = eff if isinstance(eff, int) else max(eff)
+        if max_p >= T:
+            return cache[:n_cache]
+        return cache[: cs + max_p * n_core] + cache[cs + T * n_core : n_cache]
+
     def _looped_call(
         self,
         inputs,
@@ -6637,6 +6754,7 @@ class Qwen4ExpModel(nn.Module):
         hidden_sink,
         gdn_sink,
         thinking_mask=None,
+        resolved_passes: int | list[int] | None = None,
         **kwargs,
     ):
         del kwargs
@@ -6688,6 +6806,12 @@ class Qwen4ExpModel(nn.Module):
             self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
         )
         hidden_states = mx.tile(hidden_states, (1, 1, self.args.hc_count))
+        batch_size = int(hidden_states.shape[0])
+        if resolved_passes is None:
+            resolved_passes = self._resolve_loop_passes(cache, batch_size)
+        is_mixed = isinstance(resolved_passes, list)
+        max_passes = max(resolved_passes) if is_mixed else int(resolved_passes)
+        terminal_passes = set(resolved_passes) if is_mixed else {max_passes}
         row_exact = (
             target_verify
             and _row_exact_verify_armed()
@@ -6711,7 +6835,7 @@ class Qwen4ExpModel(nn.Module):
                     ple_embed.schedule_host_inputs(inputs, cache[index])
                 elif index < ce:
                     core_off = index - cs
-                    for p in range(T):
+                    for p in range(max_passes):
                         ple_embed.schedule_host_inputs(
                             inputs, core_caches[p][core_off]
                         )
@@ -6737,15 +6861,26 @@ class Qwen4ExpModel(nn.Module):
         )
         anchor = hidden_states
 
-        core0_capture = (
-            capture
-            if T == 1
-            else (
-                {cs - 1}
-                if (draft_capture and (cs - 1) in capture)
-                else None
+        if not is_mixed:
+            core0_capture = (
+                capture
+                if max_passes == 1
+                else (
+                    {cs - 1}
+                    if (draft_capture and (cs - 1) in capture)
+                    else None
+                )
             )
-        )
+            pass0_cap = captured_by_id
+        elif 1 in terminal_passes:
+            core0_capture = capture
+            pass0_cap = {} if captured_by_id is not None else None
+        else:
+            core0_capture = (
+                {cs - 1} if (draft_capture and (cs - 1) in capture) else None
+            )
+            pass0_cap = captured_by_id
+
         m_prev = self._run_loop_segment(
             anchor,
             core,
@@ -6761,12 +6896,20 @@ class Qwen4ExpModel(nn.Module):
             layer_offset=cs,
             capture=core0_capture,
             draft_capture=draft_capture,
-            captured_by_id=captured_by_id,
+            captured_by_id=pass0_cap,
         )
+        if is_mixed and 1 in terminal_passes and captured_by_id is not None and pass0_cap:
+            captured_by_id.update(pass0_cap)
         s0 = m_prev
         s_prev = m_prev
-        for p in range(1, T):
-            is_final_pass = p == T - 1
+        selected_h = s0
+        selected_s_prev = s0
+        for p in range(1, max_passes):
+            pass_num = p + 1
+            need_capture = pass_num in terminal_passes
+            pass_cap_dict = (
+                {} if (is_mixed and need_capture and captured_by_id is not None) else captured_by_id
+            )
             out = loop.workspace_entry(p, anchor, m_prev, row_exact=row_exact)
             pass_caches = core_caches[p]
             fa_cache = next(
@@ -6802,9 +6945,9 @@ class Qwen4ExpModel(nn.Module):
                 attn_sink = (
                     []
                     if (
-                        is_final_pass
+                        need_capture
                         and draft_capture
-                        and captured_by_id is not None
+                        and pass_cap_dict is not None
                         and capture
                         and index > 0
                         and (phys_idx - 1) in capture
@@ -6829,7 +6972,7 @@ class Qwen4ExpModel(nn.Module):
                 finally:
                     _LOOP_LORA_SCOPE.reset(token)
                 if attn_sink:
-                    captured_by_id[phys_idx - 1] = attn_sink[0]
+                    pass_cap_dict[phys_idx - 1] = attn_sink[0]
                 if defer_write:
                     out, write = out[0], out[1:]
                 if eager and (
@@ -6838,9 +6981,9 @@ class Qwen4ExpModel(nn.Module):
                 ):
                     mx.async_eval(out, *(write or ()))
                 if (
-                    is_final_pass
+                    need_capture
                     and not draft_capture
-                    and captured_by_id is not None
+                    and pass_cap_dict is not None
                     and capture
                     and phys_idx in capture
                 ):
@@ -6853,24 +6996,54 @@ class Qwen4ExpModel(nn.Module):
                             out, target_verify=target_verify, write=write
                         )
                         write = None
-                    captured_by_id[phys_idx] = cap_mixed
+                    pass_cap_dict[phys_idx] = cap_mixed
             if write is not None:
                 out = _hc_write(out, *write)
+            if is_mixed and need_capture:
+                hit = mx.array([rp == pass_num for rp in resolved_passes], dtype=mx.bool_)
+                selected_h = mx.where(hit[:, None, None], out, selected_h)
+                selected_s_prev = mx.where(hit[:, None, None], m_prev, selected_s_prev)
+                if captured_by_id is not None and pass_cap_dict:
+                    for lid, cap_tensor in pass_cap_dict.items():
+                        if lid not in captured_by_id:
+                            captured_by_id[lid] = cap_tensor
+                        else:
+                            mask_view = hit.reshape(
+                                hit.shape[0], *([1] * (cap_tensor.ndim - 1))
+                            )
+                            captured_by_id[lid] = mx.where(
+                                mask_view, cap_tensor, captured_by_id[lid]
+                            )
             s_prev = m_prev
             m_prev = out
 
-        ref = s0 if loop.loop_cd_ref == "first" else s_prev
-        eff_thinking_mask = (
-            thinking_mask
-            if thinking_mask is not None
-            else self._resolve_loop_cd_thinking_mask(cache, m_prev.shape[0])
-        )
-        hidden_states = loop.apply_loop_cd(
-            m_prev,
-            ref,
-            thinking_mask=eff_thinking_mask,
-            row_exact=row_exact,
-        )
+        if max_passes == 1:
+            hidden_states = s0
+        else:
+            m_final = selected_h if is_mixed else m_prev
+            s_prev_final = selected_s_prev if is_mixed else s_prev
+            ref = s0 if loop.loop_cd_ref == "first" else s_prev_final
+            eff_thinking_mask = (
+                thinking_mask
+                if thinking_mask is not None
+                else self._resolve_loop_cd_thinking_mask(cache, batch_size)
+            )
+            if is_mixed:
+                depth_ge2 = mx.array(
+                    [rp >= 2 for rp in resolved_passes], dtype=mx.bool_
+                )
+                if eff_thinking_mask is False:
+                    pass
+                elif eff_thinking_mask is None or eff_thinking_mask is True:
+                    eff_thinking_mask = depth_ge2
+                elif isinstance(eff_thinking_mask, mx.array):
+                    eff_thinking_mask = eff_thinking_mask & depth_ge2
+            hidden_states = loop.apply_loop_cd(
+                m_final,
+                ref,
+                thinking_mask=eff_thinking_mask,
+                row_exact=row_exact,
+            )
         hidden_states, write = self._run_loop_segment(
             hidden_states,
             coda,
@@ -6943,19 +7116,42 @@ class Qwen4ExpModel(nn.Module):
         **kwargs,
     ):
         thinking_mask = kwargs.pop("thinking_mask", None)
+        loop_passes = kwargs.pop("loop_passes", None)
         del kwargs
         if self.loop is not None:
-            return self._looped_call(
-                inputs,
-                inputs_embeds,
-                mask,
-                cache,
-                position_ids,
-                capture_layer_ids,
-                hidden_sink,
-                gdn_sink,
-                thinking_mask=thinking_mask,
+            batch_size = int(
+                inputs.shape[0] if inputs is not None else inputs_embeds.shape[0]
             )
+            eff = self._resolve_loop_passes(cache, batch_size, loop_passes)
+            if isinstance(eff, int) and eff == 1 and not self.loop.lora_sites("coda"):
+                cs, ce, T = (
+                    self.loop.core_start,
+                    self.loop.core_end,
+                    self.loop.num_passes,
+                )
+                n_core = ce - cs
+                n_coda = len(self.layers) - ce
+                n_cache = cs + T * n_core + n_coda
+                if cache is not None:
+                    if len(cache) < n_cache:
+                        raise ValueError(
+                            f"loop cache has {len(cache)} slots, expected {n_cache} "
+                            f"(prelude {cs} + {T} x core {n_core} + coda {n_coda})"
+                        )
+                    cache = cache[: cs + n_core] + cache[cs + T * n_core : n_cache]
+            else:
+                return self._looped_call(
+                    inputs,
+                    inputs_embeds,
+                    mask,
+                    cache,
+                    position_ids,
+                    capture_layer_ids,
+                    hidden_sink,
+                    gdn_sink,
+                    thinking_mask=thinking_mask,
+                    resolved_passes=eff,
+                )
         if cache is not None and any(
             getattr(c, "_speculation", None) is not None for c in cache
         ):
@@ -7269,6 +7465,7 @@ class LanguageModel(Qwen3_5LanguageModel):
         return getattr(owner, "mtp", None) if owner is not None else None
 
     def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
+        loop_passes = kwargs.pop("loop_passes", None)
         return_hidden = bool(kwargs.get("return_hidden", False))
         mtp_capture = return_hidden and kwargs.get("capture_layer_ids") is None
         drafter = getattr(self, "_omlx_drafter", None)
@@ -7294,12 +7491,23 @@ class LanguageModel(Qwen3_5LanguageModel):
             and cache is not None
             and not any(getattr(c, "_speculation", None) is not None for c in cache)
         )
-        transaction = (
-            start_speculative_cache(cache or [], inputs.shape[1])
-            if verify and not one_row_step
-            else None
-        )
+        if verify and not one_row_step:
+            spec_caches = (
+                self.model._active_loop_caches(
+                    cache,
+                    int(inputs.shape[0] if inputs is not None else inputs_embeds.shape[0]),
+                    loop_passes,
+                )
+                if (self.model.loop is not None and cache)
+                else (cache or [])
+            )
+            transaction = start_speculative_cache(spec_caches, inputs.shape[1])
+        else:
+            transaction = None
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None
+        lp_token = (
+            _REQUEST_LOOP_PASSES.set(loop_passes) if loop_passes is not None else None
+        )
         try:
             output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
             if observe:
@@ -7314,6 +7522,8 @@ class LanguageModel(Qwen3_5LanguageModel):
                 self._discard_ple_snapshots(cache or [])
             raise
         finally:
+            if lp_token is not None:
+                _REQUEST_LOOP_PASSES.reset(lp_token)
             if step is not None:
                 _MTP_ONE_ROW_STEP.reset(step)
 

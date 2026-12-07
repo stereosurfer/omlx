@@ -93,6 +93,8 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "loopcd_skip_thinking",
     "loop_cd_omega",
     "loop_cd_ref",
+    "loop_passes",
+    "loop_non_thinking_passes",
 )
 
 # Excluded — never stored in a profile or template.

@@ -4019,3 +4019,484 @@ def test_qwen4_batch_qsa_quantized_bypasses_batched_rows_attention(monkeypatch):
     assert len(kernel_calls) == 1
 
 
+def _stamp_cache_loop_passes(caches, passes):
+    for c in caches:
+        if c is not None and hasattr(c, "_loop_passes"):
+            c._loop_passes = passes
+
+
+def _merge_singleton_caches(cache_lists):
+    merged = []
+    for layer_caches in zip(*cache_lists):
+        merged.append(layer_caches[0].merge(list(layer_caches)))
+    return merged
+
+
+def _quantize_non_last_qsa(caches, bits: int = 4, *, unlooped_len: int | None = None):
+    skip_idx = unlooped_len if unlooped_len is not None else max(
+        i for i, c in enumerate(caches) if isinstance(c, qwen4_language.QSAKVCache)
+    )
+    out = []
+    for i, c in enumerate(caches):
+        if isinstance(c, qwen4_language.QSAKVCache) and i != skip_idx:
+            out.append(c.to_quantized(group_size=64, bits=bits))
+        else:
+            out.append(c)
+    return out
+
+
+def _attach_test_loop(language, tmp_path, *, omega: float = 0.0):
+    _loop_sidecar(
+        tmp_path,
+        hc=4,
+        d=64,
+        core=(2, 6),
+        passes=3,
+        mixer_layers=[3, 5],
+        zero_gate=False,
+    )
+    if omega != 0.0:
+        _set_sidecar_loop_cd(tmp_path, omega=omega, ref="first")
+    language.model.attach_loop(tmp_path)
+
+
+def test_looped_qwen4_exp_request_depth_t1_bit_exact_with_unlooped_and_dflash_capture(
+    tmp_path,
+):
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    language = _loop_language_model(head_dim=64)
+    prompt = mx.array([[1, 2, 3, 4, 5, 6]])
+    step1 = mx.array([[7]])
+    window = mx.array([[8, 9, 10, 11]])
+    follow = mx.array([[12]])
+    cap_ids = [3, 5, 7]
+
+    # 1. Baseline unlooped (loop=None), bf16 and affine4.
+    # Attach a minimal drafter descriptor so LanguageModel.__call__ treats
+    # capture_layer_ids=[...] + return_hidden=True as a speculative verify window.
+    language._omlx_drafter = SimpleNamespace(target_layer_ids=cap_ids, scope_uids=None)
+    try:
+        base_c = language.make_cache()
+        base_p = language(prompt, cache=base_c, capture_layer_ids=cap_ids, return_hidden=True)
+        base_s = language(step1, cache=base_c, capture_layer_ids=cap_ids, return_hidden=True)
+        mx.eval(base_p.logits, base_s.logits, *(base_p.hidden_states + base_s.hidden_states))
+
+        set_verify_qmm_armed(True, row_exact=True)
+        try:
+            base_v = language(
+                window, cache=base_c, capture_layer_ids=cap_ids, return_hidden=True
+            )
+            mx.eval(base_v.logits, *base_v.hidden_states)
+        finally:
+            set_verify_qmm_armed(False)
+        language.rollback_speculative_cache(base_c, base_v.gdn_states, accepted=2, block_size=4)
+        base_after = language(follow, cache=base_c, return_hidden=True)
+        mx.eval(base_after.logits)
+
+        # 2. Attach T=3 sidecar and run with loop_passes=1 (both kwarg and cache-stamped).
+        _attach_test_loop(language, tmp_path, omega=0.15)
+        for use_kwarg in (True, False):
+            loop_c = language.make_cache()
+            assert len(loop_c) == 16  # 2 prelude + 3*4 core + 2 coda
+            kw = {"loop_passes": 1} if use_kwarg else {}
+            if not use_kwarg:
+                _stamp_cache_loop_passes(loop_c, 1)
+
+            lp = language(prompt, cache=loop_c, capture_layer_ids=cap_ids, return_hidden=True, **kw)
+            ls = language(step1, cache=loop_c, capture_layer_ids=cap_ids, return_hidden=True, **kw)
+            mx.eval(lp.logits, ls.logits, *(lp.hidden_states + ls.hidden_states))
+            assert float(mx.max(mx.abs(lp.logits - base_p.logits)).item()) < 1e-6
+            assert float(mx.max(mx.abs(ls.logits - base_s.logits)).item()) < 1e-6
+            for h_b, h_l in zip(base_s.hidden_states, ls.hidden_states):
+                assert float(mx.max(mx.abs(h_b - h_l)).item()) < 1e-6
+
+            set_verify_qmm_armed(True, row_exact=True)
+            try:
+                lv = language(
+                    window, cache=loop_c, capture_layer_ids=cap_ids, return_hidden=True, **kw
+                )
+                mx.eval(lv.logits, *lv.hidden_states)
+            finally:
+                set_verify_qmm_armed(False)
+            assert float(mx.max(mx.abs(lv.logits - base_v.logits)).item()) < 1e-6
+            for h_b, h_l in zip(base_v.hidden_states, lv.hidden_states):
+                assert float(mx.max(mx.abs(h_b - h_l)).item()) < 1e-6
+
+            language.rollback_speculative_cache(
+                loop_c, lv.gdn_states, accepted=2, block_size=4
+            )
+            lafter = language(follow, cache=loop_c, return_hidden=True, **kw)
+            mx.eval(lafter.logits)
+            assert float(mx.max(mx.abs(lafter.logits - base_after.logits)).item()) < 1e-6
+
+            # Untouched core_caches[1..2] slots (6..13) must stay completely empty.
+            for slot in loop_c[6:14]:
+                assert slot.empty() is True
+
+        # 3. Verify partial acceptances 0, 1, 3 + draft_capture=True + affine4 parity.
+        language.args.model_type = "qwen4_moe_text"
+        for acc in (0, 1, 3):
+            language.model.loop = None
+            bc = _quantize_non_last_qsa(language.make_cache(), unlooped_len=5)
+            mx.eval(language(prompt, cache=bc).logits)
+            bv = language(window, cache=bc, capture_layer_ids=cap_ids, return_hidden=True)
+            mx.eval(bv.logits, *bv.hidden_states)
+            language.rollback_speculative_cache(bc, bv.gdn_states, accepted=acc, block_size=4)
+            bf = language(follow, cache=bc).logits
+            mx.eval(bf)
+
+            language.model.attach_loop(tmp_path)
+            lc = _quantize_non_last_qsa(language.make_cache(), unlooped_len=5)
+            _stamp_cache_loop_passes(lc, 1)
+            mx.eval(language(prompt, cache=lc).logits)
+            lv = language(window, cache=lc, capture_layer_ids=cap_ids, return_hidden=True)
+            mx.eval(lv.logits, *lv.hidden_states)
+            assert float(mx.max(mx.abs(lv.logits - bv.logits)).item()) < 1e-6
+            for h_b, h_l in zip(bv.hidden_states, lv.hidden_states):
+                assert float(mx.max(mx.abs(h_b - h_l)).item()) < 1e-6
+            language.rollback_speculative_cache(lc, lv.gdn_states, accepted=acc, block_size=4)
+            lf = language(follow, cache=lc).logits
+            mx.eval(lf)
+            assert float(mx.max(mx.abs(lf - bf)).item()) < 1e-6
+            for slot in lc[6:14]:
+                assert slot.empty() is True
+    finally:
+        language._omlx_drafter = None
+
+
+def test_looped_qwen4_exp_request_depth_t2_and_t3_verify_rollback(tmp_path):
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    language = _loop_language_model(head_dim=64)
+    _attach_test_loop(language, tmp_path, omega=0.15)
+    prompt = mx.array([[1, 2, 3, 4]])
+    window = mx.array([[5, 6, 7, 8]])
+    follow = mx.array([[9]])
+
+    # T=2 serial oracle vs verify+rollback(accepted=1).
+    oracle_c = language.make_cache()
+    spec_c = language.make_cache()
+    _stamp_cache_loop_passes(oracle_c, 2)
+    _stamp_cache_loop_passes(spec_c, 2)
+    mx.eval(language(prompt, cache=oracle_c).logits)
+    mx.eval(language(prompt, cache=spec_c).logits)
+    for tok in (5, 6):
+        mx.eval(language(mx.array([[tok]]), cache=oracle_c).logits)
+    oracle_f = language(follow, cache=oracle_c).logits
+    mx.eval(oracle_f)
+
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        spec_v = language(window, cache=spec_c, return_hidden=True)
+        mx.eval(spec_v.logits)
+    finally:
+        set_verify_qmm_armed(False)
+    language.rollback_speculative_cache(spec_c, spec_v.gdn_states, accepted=1, block_size=4)
+    spec_f = language(follow, cache=spec_c).logits
+    mx.eval(spec_f)
+    assert float(mx.max(mx.abs(spec_f - oracle_f)).item()) < 1e-4
+
+    # core_caches[2] (slots 10..13) untouched on T=2, while core_caches[1] (6..9) is populated.
+    for slot in spec_c[10:14]:
+        assert slot.empty() is True
+    assert spec_c[7].empty() is False  # QSA layer 3 in core pass 1
+
+    # Compare T=1, T=2, T=3 on same prompt.
+    def _logits_for(depth):
+        c = language.make_cache()
+        if depth is not None:
+            _stamp_cache_loop_passes(c, depth)
+        out = language(prompt, cache=c).logits
+        mx.eval(out)
+        return out
+
+    l1, l2, l3, ldef = _logits_for(1), _logits_for(2), _logits_for(3), _logits_for(None)
+    assert mx.array_equal(l3, ldef).item()
+    assert float(mx.max(mx.abs(l2 - l1)).item()) > 1e-5
+    assert float(mx.max(mx.abs(l2 - l3)).item()) > 1e-5
+
+
+def test_looped_qwen4_exp_uniform_batched_t1_extend_extract_filter_and_ragged_rollback(
+    tmp_path,
+):
+    from mlx_vlm.models.cache import ArraysCache
+
+    language = _loop_language_model(head_dim=64)
+    _attach_test_loop(language, tmp_path, omega=0.0)
+
+    # ArraysCache empty extend must preserve combined batch_size.
+    ea, eb = ArraysCache(2), ArraysCache(2)
+    ea.extend(eb)
+    assert ea.batch_size == 2
+    assert ea.extract(0).empty() is True
+
+    for quant in (False, True):
+        singletons = []
+        prompts = [
+            mx.array([[1, 2, 3, 4]]),
+            mx.array([[2, 3, 4]]),
+            mx.array([[3, 4, 5, 6, 7]]),
+            mx.array([[4, 5, 6, 7]]),
+        ]
+        for p in prompts:
+            c = language.make_cache()
+            if quant:
+                c = _quantize_non_last_qsa(c)
+            _stamp_cache_loop_passes(c, 1)
+            mx.eval(language(p, cache=c).logits)
+            singletons.append(c)
+
+        # Merge B=2 then extend with remaining B=2 -> B=4 uniform T=1 batch.
+        batch_a = _merge_singleton_caches(singletons[:2])
+        batch_b = _merge_singleton_caches(singletons[2:])
+        for ca, cb in zip(batch_a, batch_b):
+            ca.extend(cb)
+        assert batch_a[7]._loop_passes == [1, 1, 1, 1]
+
+        win = mx.array([[8, 9, 10, 11]] * 4)
+        v_out = language(win, cache=batch_a, return_hidden=True)
+        mx.eval(v_out.logits)
+        assert v_out.logits.shape == (4, 4, language.args.vocab_size)
+        language.rollback_speculative_cache(
+            batch_a, v_out.gdn_states, accepted=[0, 2, 1, 3], block_size=4
+        )
+        step_out = language(mx.array([[12]] * 4), cache=batch_a)
+        mx.eval(step_out.logits)
+        assert step_out.logits.shape == (4, 1, language.args.vocab_size)
+
+        # Untouched core_caches[1..2] still empty, extract/filter safe for all rows.
+        for idx in range(4):
+            row = [c.extract(idx) for c in batch_a]
+            for slot in row[6:14]:
+                assert slot.empty() is True
+            assert row[7]._loop_passes == 1
+
+        for c in batch_a:
+            c.filter([0, 3])
+        assert batch_a[7]._loop_passes == [1, 1]
+        after_filter = language(mx.array([[13], [14]]), cache=batch_a)
+        mx.eval(after_filter.logits)
+        assert after_filter.logits.shape == (2, 1, language.args.vocab_size)
+
+
+def test_looped_qwen4_exp_mixed_depth_batch_and_filter_rebound(tmp_path):
+    language = _loop_language_model(head_dim=64)
+    _attach_test_loop(language, tmp_path, omega=0.15)
+    cap_ids = [3, 5, 7]
+
+    prompts = [
+        mx.array([[1, 2, 3, 4]]),
+        mx.array([[2, 3, 4, 5, 6]]),
+        mx.array([[3, 4, 5]]),
+    ]
+    depths = [1, 2, 3]
+    next_ids = mx.array([[7], [8], [9]])
+    window = mx.array([[10, 11, 12, 13]] * 3)
+    follow = mx.array([[14], [15], [16]])
+
+    solo_caches = []
+    solo_step_logits = []
+    solo_verify_logits = []
+    solo_verify_hidden = []
+    for i, (p, d) in enumerate(zip(prompts, depths)):
+        sc = language.make_cache()
+        _stamp_cache_loop_passes(sc, d)
+        mx.eval(language(p, cache=sc).logits)
+        st = language(
+            next_ids[i : i + 1], cache=sc, capture_layer_ids=cap_ids, return_hidden=True
+        )
+        mx.eval(st.logits, *st.hidden_states)
+        solo_step_logits.append(st.logits)
+
+        vo = language(
+            window[i : i + 1], cache=sc, capture_layer_ids=cap_ids, return_hidden=True
+        )
+        mx.eval(vo.logits, *vo.hidden_states)
+        solo_verify_logits.append(vo.logits)
+        solo_verify_hidden.append(vo.hidden_states)
+        solo_caches.append(sc)
+
+    # Re-create fresh prefilled singletons for mixed B=3 merge.
+    prefilled = []
+    for p, d in zip(prompts, depths):
+        c = language.make_cache()
+        _stamp_cache_loop_passes(c, d)
+        mx.eval(language(p, cache=c).logits)
+        prefilled.append(c)
+
+    mixed = _merge_singleton_caches(prefilled)
+    # Extending warm T=3 with empty T=1 must keep live dtype (no float32 promotion).
+    b3 = _merge_singleton_caches([prefilled[2]])
+    b1 = _merge_singleton_caches([prefilled[0]])
+    for c3, c1 in zip(b3, b1):
+        c3.extend(c1)
+    assert b3[7].kv_cache.keys.dtype == prefilled[2][7].keys.dtype
+    assert b3[7]._loop_passes == [3, 1]
+
+    # Explicitly test bfloat16 QSAKVCache extend against empty T=1 keeps bfloat16.
+    q_bf16 = qwen4_language.QSAKVCache()
+    q_bf16._loop_passes = 3
+    q_bf16.update_and_fetch(
+        mx.ones((1, 2, 4, 64), mx.bfloat16), mx.ones((1, 2, 4, 64), mx.bfloat16)
+    )
+    q_bf16.update_indexer(
+        mx.ones((1, 4, 16), mx.bfloat16), mx.arange(4, dtype=mx.int32)[None]
+    )
+    q_empty = qwen4_language.QSAKVCache()
+    q_empty._loop_passes = 1
+    batch_bf16 = q_bf16.to_batch([0])
+    batch_bf16.extend(q_empty.to_batch([0]))
+    assert batch_bf16.kv_cache.keys.dtype == mx.bfloat16
+    assert batch_bf16._loop_passes == [3, 1]
+
+    m_st = language(next_ids, cache=mixed, capture_layer_ids=cap_ids, return_hidden=True)
+    mx.eval(m_st.logits, *m_st.hidden_states)
+    for i in range(3):
+        assert (
+            float(mx.max(mx.abs(m_st.logits[i : i + 1] - solo_step_logits[i])).item())
+            < 1e-3
+        )
+
+    m_vo = language(window, cache=mixed, capture_layer_ids=cap_ids, return_hidden=True)
+    mx.eval(m_vo.logits, *m_vo.hidden_states)
+    for i in range(3):
+        assert (
+            float(
+                mx.max(mx.abs(m_vo.logits[i : i + 1] - solo_verify_logits[i])).item()
+            )
+            < 1e-3
+        )
+        for h_m, h_s in zip(m_vo.hidden_states, solo_verify_hidden[i]):
+            assert float(mx.max(mx.abs(h_m[i : i + 1] - h_s)).item()) < 1e-3
+
+    # Verify with drafter armed so LanguageModel starts a SpeculativeCacheTransaction.
+    language._omlx_drafter = SimpleNamespace(target_layer_ids=cap_ids, scope_uids=None)
+    try:
+        m_vo_rb = language(
+            window, cache=mixed, capture_layer_ids=cap_ids, return_hidden=True
+        )
+        mx.eval(m_vo_rb.logits)
+        language.rollback_speculative_cache(
+            mixed, m_vo_rb.gdn_states, accepted=[0, 2, 1], block_size=4
+        )
+    finally:
+        language._omlx_drafter = None
+    after_rb = language(follow, cache=mixed)
+    mx.eval(after_rb.logits)
+    assert after_rb.logits.shape == (3, 1, language.args.vocab_size)
+
+    # After filtering out T=2 and T=3, survivor T=1 runs native 40L fast path cleanly.
+    for c in mixed:
+        c.filter([0])
+    assert mixed[7]._loop_passes == [1]
+    assert language.model._resolve_loop_passes(mixed, 1) == 1
+    surv = language(mx.array([[17]]), cache=mixed)
+    mx.eval(surv.logits)
+    assert surv.logits.shape == (1, 1, language.args.vocab_size)
+
+
+def test_looped_qwen4_exp_scheduler_and_api_loop_passes_routing():
+    from omlx.model_settings import ModelSettings
+    from omlx.scheduler import Scheduler, SchedulerConfig
+    from omlx import server as server_mod
+
+    ms = ModelSettings(loop_passes=3, loop_non_thinking_passes=1)
+    assert ms.loop_passes == 3 and ms.loop_non_thinking_passes == 1
+    for bad in (0, 17, True, "1"):
+        with pytest.raises(ValueError):
+            ModelSettings(loop_passes=bad)
+        with pytest.raises(ValueError):
+            ModelSettings(loop_non_thinking_passes=bad)
+
+    orig_fn = server_mod.get_model_settings_for_request
+    server_mod.get_model_settings_for_request = lambda _model_id: ms
+    try:
+        # Precedence: request.loop_passes > enable_thinking=False > ms.loop_passes
+        req_exp = SimpleNamespace(loop_passes=2)
+        assert (
+            server_mod._resolve_loop_passes(
+                req_exp, "m", chat_template_kwargs={"enable_thinking": False}
+            )
+            == 2
+        )
+        req_non_think = SimpleNamespace(loop_passes=None, thinking=None)
+        assert (
+            server_mod._resolve_loop_passes(
+                req_non_think, "m", chat_template_kwargs={"enable_thinking": False}
+            )
+            == 1
+        )
+        req_anth_off = SimpleNamespace(
+            loop_passes=None, thinking=SimpleNamespace(type="disabled")
+        )
+        assert server_mod._resolve_loop_passes(req_anth_off, "m") == 1
+        req_think = SimpleNamespace(loop_passes=None, thinking=None)
+        assert (
+            server_mod._resolve_loop_passes(
+                req_think, "m", chat_template_kwargs={"enable_thinking": True}
+            )
+            == 3
+        )
+    finally:
+        server_mod.get_model_settings_for_request = orig_fn
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.config = SchedulerConfig(loop_passes=3, loop_non_thinking_passes=1)
+    sched.model = SimpleNamespace(
+        language_model=SimpleNamespace(
+            model=SimpleNamespace(loop=SimpleNamespace(loop_cd_omega=0.0, num_passes=3))
+        )
+    )
+    sched._prefix_cache_prepared = set()
+    sched.block_aware_cache = None
+
+    req_t1 = SimpleNamespace(
+        request_id="r1",
+        sampling_params=SimpleNamespace(loop_passes=1),
+        needs_think_prefix=True,
+        vlm_extra_keys_for_cache=None,
+    )
+    req_nt = SimpleNamespace(
+        request_id="r2",
+        sampling_params=SimpleNamespace(loop_passes=None),
+        needs_think_prefix=False,
+        vlm_extra_keys_for_cache=None,
+    )
+    req_t3 = SimpleNamespace(
+        request_id="r3",
+        sampling_params=SimpleNamespace(loop_passes=None),
+        needs_think_prefix=True,
+        vlm_extra_keys_for_cache=None,
+    )
+    assert sched._resolve_request_loop_passes(req_t1) == 1
+    assert sched._resolve_request_loop_passes(req_nt) == 1
+    assert sched._resolve_request_loop_passes(req_t3) == 3
+    assert sched._request_uses_reduced_loop_passes(req_t1) is True
+    assert sched._request_uses_reduced_loop_passes(req_nt) is True
+    assert sched._request_uses_reduced_loop_passes(req_t3) is False
+
+    c_qsa = qwen4_language.QSAKVCache()
+    sched._stamp_loop_passes([c_qsa], req_t1)
+    assert c_qsa._loop_passes == 1
+    sched._stamp_loop_passes([c_qsa], req_t3)
+    assert c_qsa._loop_passes == 3
+
+    # Reduced-depth requests bypass prefix-cache lookup.
+    sched._prepare_prefix_cache_for_request(req_t1)
+    assert "r1" in sched._prefix_cache_prepared
+
+    # Reduced-depth requests bypass DFlash2 cross-request context reuse.
+    prep_calls = []
+    sched.model._omlx_drafter = SimpleNamespace(
+        window=8, prepare_request=lambda *a: prep_calls.append(a)
+    )
+    req_t1.prompt_token_ids = list(range(20))
+    req_t3.prompt_token_ids = list(range(20))
+    sched._dflash_prepare_request(req_t1, 16)
+    assert prep_calls == []
+    sched._dflash_prepare_request(req_t3, 16)
+    assert len(prep_calls) == 1
+
+
+

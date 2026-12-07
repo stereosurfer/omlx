@@ -2131,6 +2131,33 @@ def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     return None
 
 
+def _resolve_loop_passes(
+    request,
+    model_id: str | None,
+    *,
+    chat_template_kwargs: dict | None = None,
+) -> int | None:
+    """Resolve recurrent loop depth: request param > non-thinking setting > default."""
+    req_passes = getattr(request, "loop_passes", None)
+    if req_passes is not None:
+        if isinstance(req_passes, bool) or not isinstance(req_passes, int) or not (1 <= req_passes <= 16):
+            raise ValueError("loop_passes must be an integer in [1, 16]")
+        return req_passes
+    ms = get_model_settings_for_request(model_id)
+    if ms is None:
+        return None
+    thinking_type = getattr(getattr(request, "thinking", None), "type", None)
+    thinking_off = (
+        (chat_template_kwargs or {}).get("enable_thinking") is False
+        or thinking_type == "disabled"
+    )
+    if thinking_off and getattr(ms, "loop_non_thinking_passes", None) is not None:
+        return int(ms.loop_non_thinking_passes)
+    if getattr(ms, "loop_passes", None) is not None:
+        return int(ms.loop_passes)
+    return None
+
+
 def _resolve_gpu_power_limit(request, model_id: str | None) -> int | None:
     """Return the lower of the request and model-settings GPU power caps."""
     limits = [getattr(request, "gpu_power_limit_w", None)]
@@ -4837,6 +4864,9 @@ async def create_completion(
             thinking_budget = _resolve_thinking_budget(request, request.model)
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
+            loop_passes = _resolve_loop_passes(request, request.model)
+            if loop_passes is not None:
+                gen_kwargs["loop_passes"] = loop_passes
             # A list prompt runs one engine request per prompt, so no single id.
             if len(prompts) == 1:
                 gen_kwargs["_request_id"] = inference_request_id
@@ -5366,6 +5396,11 @@ async def create_chat_completion(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
+        loop_passes = _resolve_loop_passes(
+            request, request.model, chat_template_kwargs=merged_ct_kwargs
+        )
+        if loop_passes is not None:
+            chat_kwargs["loop_passes"] = loop_passes
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
@@ -6279,6 +6314,9 @@ async def stream_completion(
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
+    loop_passes = _resolve_loop_passes(request, request.model)
+    if loop_passes is not None:
+        gen_kwargs["loop_passes"] = loop_passes
     if inference_request_id is not None:
         gen_kwargs["_request_id"] = inference_request_id
     progress_request_id = None
@@ -8262,6 +8300,11 @@ async def create_anthropic_message(
         # Add thinking budget if applicable
         if prompt.thinking_budget is not None:
             chat_kwargs["thinking_budget"] = prompt.thinking_budget
+        loop_passes = _resolve_loop_passes(
+            request, request.model, chat_template_kwargs=merged_ct_kwargs
+        )
+        if loop_passes is not None:
+            chat_kwargs["loop_passes"] = loop_passes
 
         if is_auto_mode_classifier_request(request):
             # Claude Code sends no thinking field here for non-Claude model
@@ -9081,6 +9124,11 @@ async def create_response(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
+        loop_passes = _resolve_loop_passes(
+            request, request.model, chat_template_kwargs=merged_ct_kwargs
+        )
+        if loop_passes is not None:
+            chat_kwargs["loop_passes"] = loop_passes
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt

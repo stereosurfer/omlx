@@ -766,6 +766,13 @@ class BatchedEngine(BaseEngine):
             else SchedulerConfig()
         )
         scheduler_config.moe_offload_active = bool(moe_offload_wrapped)
+        if self._model_settings is not None:
+            scheduler_config.loop_passes = getattr(
+                self._model_settings, "loop_passes", None
+            )
+            scheduler_config.loop_non_thinking_passes = getattr(
+                self._model_settings, "loop_non_thinking_passes", None
+            )
         signature = getattr(self._model, "_omlx_k2_ane_signature", None)
         if signature:
             scheduler_config.model_name = (
@@ -1200,6 +1207,7 @@ class BatchedEngine(BaseEngine):
             stop=stop or [],
             ignore_eos=bool(kwargs.get("ignore_eos", False)),
             thinking_budget=kwargs.get("thinking_budget", None),
+            loop_passes=kwargs.get("loop_passes", None),
             compiled_grammar=kwargs.get("compiled_grammar", None),
             seed=kwargs.get("seed", None),
             stop_skips_reasoning=kwargs.get("stop_skips_reasoning", False),
@@ -1290,6 +1298,7 @@ class BatchedEngine(BaseEngine):
             stop=stop or [],
             ignore_eos=bool(kwargs.get("ignore_eos", False)),
             thinking_budget=kwargs.get("thinking_budget", None),
+            loop_passes=kwargs.get("loop_passes", None),
             compiled_grammar=kwargs.get("compiled_grammar", None),
             seed=kwargs.get("seed", None),
             stop_skips_reasoning=kwargs.get("stop_skips_reasoning", False),

@@ -649,6 +649,8 @@ class ModelSettings:
     loopcd_skip_thinking: bool = False
     loop_cd_omega: Optional[float] = None
     loop_cd_ref: Optional[str] = None
+    loop_passes: Optional[int] = None
+    loop_non_thinking_passes: Optional[int] = None
 
     # Model management flags
     is_pinned: bool = False
@@ -763,6 +765,11 @@ class ModelSettings:
             self.loop_cd_omega = float(self.loop_cd_omega)
         if self.loop_cd_ref is not None and self.loop_cd_ref not in ("first", "prev"):
             raise ValueError("loop_cd_ref must be 'first' or 'prev'")
+        for attr in ("loop_passes", "loop_non_thinking_passes"):
+            val = getattr(self, attr)
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, int) or not (1 <= val <= 16):
+                    raise ValueError(f"{attr} must be an integer in [1, 16]")
 
     def to_dict(self) -> dict:
         """Convert to dictionary, excluding None values.

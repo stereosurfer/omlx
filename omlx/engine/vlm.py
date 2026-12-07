@@ -2643,6 +2643,13 @@ class VLMBatchedEngine(BaseEngine):
             else SchedulerConfig()
         )
         scheduler_config.moe_offload_active = bool(moe_offload_wrapped)
+        if self._model_settings is not None:
+            scheduler_config.loop_passes = getattr(
+                self._model_settings, "loop_passes", None
+            )
+            scheduler_config.loop_non_thinking_passes = getattr(
+                self._model_settings, "loop_non_thinking_passes", None
+            )
 
         engine_config = EngineConfig(
             model_name=self._model_name,
@@ -5167,6 +5174,7 @@ class VLMBatchedEngine(BaseEngine):
             ignore_eos=bool(kwargs.get("ignore_eos", False)),
             stop_token_ids=extra_stop_ids or None,
             thinking_budget=kwargs.get("thinking_budget", None),
+            loop_passes=kwargs.get("loop_passes", None),
             compiled_grammar=kwargs.get("compiled_grammar", None),
             seed=kwargs.get("seed", None),
             stop_skips_reasoning=kwargs.get("stop_skips_reasoning", False),
@@ -5291,6 +5299,7 @@ class VLMBatchedEngine(BaseEngine):
             ignore_eos=bool(kwargs.get("ignore_eos", False)),
             stop_token_ids=extra_stop_ids or None,
             thinking_budget=kwargs.get("thinking_budget", None),
+            loop_passes=kwargs.get("loop_passes", None),
             compiled_grammar=kwargs.get("compiled_grammar", None),
             seed=kwargs.get("seed", None),
             stop_skips_reasoning=kwargs.get("stop_skips_reasoning", False),

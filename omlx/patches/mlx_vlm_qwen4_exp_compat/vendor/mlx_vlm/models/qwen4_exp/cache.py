@@ -789,7 +789,7 @@ class ArraysCache(_BaseCache):
 
     def extract(self, idx):
         cache = ArraysCache(len(self.cache))
-        cache.cache = [c[idx : idx + 1] for c in self.cache]
+        cache.cache = [c[idx : idx + 1] if c is not None else None for c in self.cache]
         return cache
 
     def prepare(self, lengths=None, **kwargs):
@@ -1028,6 +1028,7 @@ def dynamic_roll(x, shifts, axis):
 
 class BatchKVCache(_BaseCache):
     step = 256
+    _preserve_extend_dtype = True
 
     def __init__(self, left_padding: List[int]):
         """
@@ -1172,12 +1173,14 @@ class BatchKVCache(_BaseCache):
 
         # Pad the keys and values so they are right-justified
         # with the index and the same size
+        empty_dtype = (self.keys if self.keys is not None else other.keys).dtype
+
         def pad(c):
             k, v = c.keys, c.values
             if k is None:
                 Bc = c.offset.shape[0]
-                k = mx.array([]).reshape(Bc, H, 0, D)
-                v = mx.array([]).reshape(Bc, H, 0, M)
+                k = mx.zeros((Bc, H, 0, D), dtype=empty_dtype)
+                v = mx.zeros((Bc, H, 0, M), dtype=empty_dtype)
             left = max_idx - c._idx
             right = max_size - k.shape[2] - left
             if right < 0:
@@ -1198,7 +1201,11 @@ class BatchKVCache(_BaseCache):
 
     def extract(self, idx):
         cache = KVCache()
+        if self.keys is None or self._idx == 0:
+            return cache
         padding = self.left_padding[idx].item()
+        if padding >= self._idx:
+            return cache
         cache.keys = mx.contiguous(self.keys[idx : idx + 1, :, padding : self._idx])
         cache.values = mx.contiguous(self.values[idx : idx + 1, :, padding : self._idx])
         cache.offset = cache.keys.shape[2]

@@ -332,6 +332,7 @@ class _CapacityMethods:
         empty_dtype = (
             (self.keys if self.keys is not None else other.keys).dtype
             if isinstance(self, LMBatchKVCache)
+            or getattr(self, "_preserve_extend_dtype", False)
             else mx.float32
         )
 
@@ -526,8 +527,12 @@ class _CapacityMethods:
         return cache
 
     def extract(self, idx):
+        if self.keys is None or self._idx == 0:
+            return LMKVCache() if isinstance(self, LMBatchKVCache) else KVCache()
         padding = self.left_padding.tolist()[idx]
         length = self._idx - padding
+        if length <= 0:
+            return LMKVCache() if isinstance(self, LMBatchKVCache) else KVCache()
         row_keys = self.keys[idx : idx + 1, :, padding : self._idx, :]
         row_values = self.values[idx : idx + 1, :, padding : self._idx, :]
         if isinstance(self, LMBatchKVCache):

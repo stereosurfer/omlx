@@ -58,6 +58,7 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
         _patch_prompt_utils()
         _patch_prompt_loop()
         _patch_model_file_bypass()
+        _patch_vlm_arrays_cache_empty_ops()
     except Exception as exc:  # noqa: BLE001
         logger.debug("Qwen4-Exp mlx-vlm registration failed: %s", exc)
         return False
@@ -65,6 +66,45 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
     _APPLIED = True
     logger.info("Qwen4-Exp mlx-vlm compatibility patch applied")
     return True
+
+
+def _patch_vlm_arrays_cache_empty_ops() -> None:
+    """Make stock ``mlx_vlm`` ``ArraysCache`` safe when unused slots remain ``None``.
+
+    Request-level reduced loop depth leaves ``core_caches[1..2]`` untouched on
+    ``T=1`` / ``T=2`` rows. Patching the stock class in place preserves exact-type
+    checks in speculative rollback while guarding ``extract`` and ``extend``
+    against empty ``None`` slots.
+    """
+    from mlx_vlm.models.cache import ArraysCache
+
+    if not getattr(ArraysCache.extract, "_omlx_empty_slot_safe", False):
+
+        def extract(self, idx):
+            cache = type(self)(len(self.cache))
+            cache.cache = [
+                c[idx : idx + 1] if c is not None else None for c in self.cache
+            ]
+            return cache
+
+        extract._omlx_empty_slot_safe = True
+        ArraysCache.extract = extract
+
+    orig_extend = ArraysCache.extend
+    if not getattr(orig_extend, "_omlx_empty_slot_safe", False):
+
+        def extend(self, other):
+            total_batch = self.batch_size + other.batch_size
+            orig_extend(self, other)
+            if (
+                all(c is None for c in self.cache)
+                and self._left_padding is None
+                and self._lengths is None
+            ):
+                self.left_padding = mx.zeros((total_batch,), dtype=mx.int32)
+
+        extend._omlx_empty_slot_safe = True
+        ArraysCache.extend = extend
 
 
 def _patch_model_file_bypass() -> None:
