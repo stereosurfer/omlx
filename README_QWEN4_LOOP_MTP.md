@@ -6,7 +6,7 @@ This branch (**`stereosurfer-qwen4-loop-mtp`**) packages StereoSurfer's complete
 
 ---
 
-## Included Patch Stack (`origin/main@546aa68` [includes merged `#6021` `ae58f5f7`] + 9 Feature/Fix Groups)
+## Included Patch Stack (`origin/main@546aa68` [includes merged `#6021` `ae58f5f7`] + 10 Feature/Fix Groups)
 
 1. **`df9b7e2`** ([`jundot/omlx#6015`](https://github.com/jundot/omlx/pull/6015), PR head `5efc370`): `affine4` / `affine8` KV cache quantization support on Qwen4 QSA layers, plus `batched_rows_attention` guard for `BatchQSAQuantizedKVCache`.
 2. **`1ba3a16`** ([`jundot/omlx#6023`](https://github.com/jundot/omlx/pull/6023)): Prefix-cache boundary tail promotion (`8.93×` faster repeat TTFT, `0 B` extra SSD on one-off prompts).
@@ -19,6 +19,7 @@ This branch (**`stereosurfer-qwen4-loop-mtp`**) packages StereoSurfer's complete
 7. **`987dcf9..443f552`**: **Skinny NAX 8-bit & Batched Verify Prerequisites** — 8-bit `group_size=128` skinny QMM (`7..8`-row verify), batched MoE verify/decode acceleration, `DFlash` prefill seed capture bounding (`#5901`), and opt-in `OMLX_QWEN4_SINGLE_ROW_NAX_VERIFY=1` (`verify_rows >= 6`).
 8. **`1fcb906`**: **Consolidated M5 Max Metal 4 NAX Stack (`OMLX_QWEN4_M5_NAX_UNIFIED=1`, default ON)** — Expert-deduplicated MoE NAX verify (`arniwesth/omlx#1`), 3-launch NAX HC verify (`arniwesth/omlx#3`), leak-free batched-only GDN sigmoid mega-kernel (`batch * Hv >= 60`, `arniwesth/omlx#4/#5`), `>= 16384` sparse-only QSA NAX (`sparse_gqa_attention` + `sparse_gqa_attention_batched`, `arniwesth/omlx#4/#5`, `jundot/omlx#6049`), short MoE sorted QMV (`jundot/omlx#6032`), and pruned positive-only M5 row-exact tiles (`jundot/omlx#5943/#5956/#5935`).
 9. **`fa3ef6f..43cc84e`**: **Single-Resident Request-Level Dynamic Loop Depth (`T=1..T`) & Option B Depth-Namespaced Prefix Cache** — Per-request `loop_passes` / `loop_non_thinking_passes` / `reasoning_effort` routing with zero-overhead 40L fast path (`eff == 1`), mixed-batch `[1,2,3]` inactive-pass sanitization + surgical `ArraysCache` empty-slot safety, depth-namespaced Prefix Cache (`loop_passes:<T_eff>`) across Hot / Flat SSD V3 / Split-GDN SSD (`_inactive_loop_slot_range` with `VLMModelAdapter`), and `loop_passes`-isolated DFlash2 `_KeptContext`.
+10. **`6c92ac8..6dc239f`**: **Optional Thinking-Control Processors (`ThinkingBudgetProcessor` soft wrap-up / loop guard + `ThinkingPresencePenaltyProcessor`)** — Strictly opt-in / default-off (`thinking_soft_close=False`, `thinking_loop_ngram_size=0`, `thinking_presence_penalty=0.0`), full `DFlash2`/VLM-MTP snapshot/restore compatibility (`supports_vlm_mtp_processing`), wired in `SamplingParams`, `VLMBatchedEngine`, `BatchedEngine`, and `Scheduler`.
 
 ---
 
@@ -156,5 +157,13 @@ Verified on Apple M5 Max (`mlx 0.33.0+gdn5074`, `Qwen4-35B-A3B-Uncensored-oQ4e-l
 - **Bit-Exact Parity:** A1 (`loop72 T=1` vs standalone `40L`) 100% SHA-256 exact across `c=1` thinking/direct/auto-non-thinking and `c=4` (`4/4` rows); A4 concurrent rebound (`[1,3] -> T=1 solo -> join T=3`) 100% SHA-256 exact (`token_match_rate = 1.0`).
 - **Option B Depth-Namespaced Prefix Cache (`506` tokens, Hot + SSD):** `t1_cold=0`, `t3_after_t1=0` (cross-depth miss isolation), `t1_warm=505` (`0.0162s` TTFT, `13.0x` speedup), `t3_warm=505` (`0.0260s`), `t1_ssd=505` (`0.0255s`), `t3_ssd=505` (`0.0459s`), all warm & SSD runs `sha_match=true`.
 - **Routing & Hygiene:** API/Scheduler routing (`think=3`, `direct=1`, `classifier=1`, `hot_clear=2`) passed with zero MTP/rollback/batch warnings (`0, 0, 0`).
+
+### 8. Optional Thinking-Control Processors & 72L Reasoning Eval
+Evaluated on fixed 72L (`56cb069` + `DFlash2` `b=4`) across the deterministic 76-problem manifest (`40` MMLU-Pro STEM, `24` LCB Medium, `12` LCB Hard; report in `20261207-qwen4-route-bc-think-control/REPORT_ABC.md`):
+- **Single-Shot Long-Coding Optimum (`thinking_budget=24000`):** LCB Hard **`8/12 (66.67%)`** (`caps=0`, `unclosed=0`, `mean_think=16900.3`, `159.80 agg tok/s`) vs uncapped `72L high` `5/12 (41.67%)` (`caps=7`).
+- **MMLU-Pro STEM (`low` effort & `c=4 maj@4`):** `reasoning_effort="low"` reached **`32/40 (80.00%)`** (`-28.8%` think tokens vs `high` `30/40`), while `c=4` parallel voting (`temp=0.6`, `budget=2500`) achieved **`maj@4 = 34/40 (85.00%)`**, **`pass@4 = 38/40 (95.00%)`** (`23.422 GiB`).
+- **Opt-In Route B (`thinking_soft_close=True`, `loop_ngram_size=24`):** MMLU-Pro `31/40 (77.50%)` (`-36.2%` think tokens); LCB Hard `7/12 (58.33%)` (first-ever rescue of `arc191_d`, though `loop_ngram_size=24` prematurely cut `3313` at `10,604` tokens).
+- **Opt-In Route C (`<think>`-only `thinking_presence_penalty=0.6`, `budget=24000`):** Full `DFlash2` compatibility (`0` `BatchGenerator` fallbacks), LCB Hard `6/12 (50.00%)` (first-ever rescue of `arc194_d` in `9,456` tokens, while `0.6` under greedy decoding degraded long derivations; union across 72L control arms reached `11/12 = 91.67%`).
+- **Defaults Preserved:** All new knobs (`thinking_soft_close=False`, `thinking_loop_ngram_size=0`, `thinking_presence_penalty=0.0`) remain strictly opt-in / off by default (`loop_ngram_size=24` is **not** enabled by default).
 
 > **Disclosures:** Benchmarks above ran on a 4-bit uncensored checkpoint (`dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp`) rather than upstream FP8 weights. The 183-task accuracy table ran at default `loop_cd_omega=0.0`, while optional `LoopCD-Hidden` (`ω=0.15`) runtime control is implemented in `1eee2b7` and evaluated above.
