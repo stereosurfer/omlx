@@ -10,6 +10,7 @@ import mlx.core as mx
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.mlx_lm_mtp import batched_head
 from ...utils.sampling import top_k_indices
+from .draft_vocab import apply_markov_step_logits, scatter_dense_logprobs
 from .kernels import select_kernel
 
 
@@ -19,26 +20,47 @@ def greedy_proposals(logits: mx.array) -> mx.array:
     return mx.argmax(logits, axis=-1)
 
 
-def sample_positions(logits: mx.array, samplers: list) -> list[tuple]:
+def sample_positions(
+    logits: mx.array,
+    samplers: list,
+    *,
+    vocab_ids: mx.array | None = None,
+    full_vocab: int | None = None,
+) -> list[tuple]:
     """Independent per-position proposals (DFlash v1) with their q rows."""
     out = []
+    q_vocab = int(full_vocab) if full_vocab is not None else int(logits.shape[-1])
     lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
     for index, sampler in enumerate(samplers):
         if sampler is None:
-            out.append((mx.argmax(logits[index : index + 1], axis=-1), []))
+            picks = mx.argmax(logits[index : index + 1], axis=-1)
+            if vocab_ids is not None:
+                picks = vocab_ids[picks]
+            out.append((picks, []))
             continue
         tokens, accept = [], []
         for position in range(lp.shape[1]):
             token, accept_lp = bg._sample_draft_with_logprobs(
                 sampler, lp[index, position : position + 1]
             )
+            if vocab_ids is not None:
+                token = vocab_ids[token.reshape(1)]
+                accept_lp = scatter_dense_logprobs(accept_lp, vocab_ids, q_vocab)
             tokens.append(token.reshape(1))
             accept.append(accept_lp.reshape(-1))
         out.append((mx.concatenate(tokens)[None], accept))
     return out
 
 
-def select_markov(markov, logits, anchors, samplers) -> list[tuple]:
+def select_markov(
+    markov,
+    logits,
+    anchors,
+    samplers,
+    *,
+    vocab_ids: mx.array | None = None,
+    full_vocab: int | None = None,
+) -> list[tuple]:
     """DSpark proposals: each position adds the Markov transition from the
     previously chosen token, left to right.
 
@@ -46,27 +68,48 @@ def select_markov(markov, logits, anchors, samplers) -> list[tuple]:
     controller verifies a shorter prefix never evaluates the steps behind it.
     """
     batch = len(samplers)
+    q_vocab = int(full_vocab) if full_vocab is not None else int(logits.shape[-1])
     prev = anchors.reshape(-1)
     tokens, accepts = [], [[] for _ in range(batch)]
     for step in range(logits.shape[1]):
-        step_logits = markov.apply_step_logits(logits[:, step], prev)
+        if vocab_ids is not None:
+            step_logits = apply_markov_step_logits(
+                markov, logits[:, step], prev, vocab_ids, q_vocab
+            )
+        else:
+            step_logits = markov.apply_step_logits(logits[:, step], prev)
         if all(sampler is None for sampler in samplers):
             prev = mx.argmax(step_logits, axis=-1)
+            if vocab_ids is not None:
+                prev = vocab_ids[prev]
         elif all(sampler is not None for sampler in samplers):
             lp = step_logits - mx.logsumexp(step_logits, axis=-1, keepdims=True)
             prev, density = batched_head._sample_rows(samplers, lp)
+            if vocab_ids is not None:
+                prev = vocab_ids[prev]
             for index in range(batch):
-                accepts[index].append(density[index])
+                row_q = (
+                    scatter_dense_logprobs(density[index], vocab_ids, q_vocab)
+                    if vocab_ids is not None
+                    else density[index]
+                )
+                accepts[index].append(row_q)
         else:
             lp = step_logits - mx.logsumexp(step_logits, axis=-1, keepdims=True)
             picks = []
             for index, sampler in enumerate(samplers):
                 if sampler is None:
-                    picks.append(mx.argmax(step_logits[index : index + 1], axis=-1))
+                    pick = mx.argmax(step_logits[index : index + 1], axis=-1)
+                    if vocab_ids is not None:
+                        pick = vocab_ids[pick]
+                    picks.append(pick)
                     continue
                 token, accept_lp = bg._sample_draft_with_logprobs(
                     sampler, lp[index : index + 1]
                 )
+                if vocab_ids is not None:
+                    token = vocab_ids[token.reshape(1)]
+                    accept_lp = scatter_dense_logprobs(accept_lp, vocab_ids, q_vocab)
                 picks.append(token.reshape(1))
                 accepts[index].append(accept_lp.reshape(-1))
             prev = mx.concatenate(picks)
@@ -134,14 +177,22 @@ def select_fused(
     *,
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
+    vocab_ids: mx.array | None = None,
+    full_vocab: int | None = None,
 ) -> list[tuple]:
     """``select_sampled`` in one launch with sparse q over the candidates."""
     batch, length, vocab = logits.shape
-    search_logits = (
-        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
-    )
-    candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
-    unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    q_vocab = int(full_vocab) if full_vocab is not None else vocab
+    if vocab_ids is not None:
+        sub_cand = top_k_indices(logits, selector.top_k).astype(mx.int32)
+        unary = mx.take_along_axis(logits, sub_cand, axis=-1)
+        candidates = vocab_ids[sub_cand]
+    else:
+        search_logits = (
+            logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+        )
+        candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
+        unary = mx.take_along_axis(search_logits, candidates, axis=-1)
     projected = selector.hidden_projection(hidden)
     cap = float(post_softcap or 0.0)
     params = mx.array(
@@ -185,7 +236,7 @@ def select_fused(
             (
                 []
                 if sampler is None
-                else bg.SparseDraftQ(candidates[index], logq[index], vocab)
+                else bg.SparseDraftQ(candidates[index], logq[index], q_vocab)
             ),
         )
         for index, sampler in enumerate(samplers)
@@ -207,6 +258,8 @@ def select_sampled(
     *,
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
+    vocab_ids: mx.array | None = None,
+    full_vocab: int | None = None,
 ) -> list[tuple]:
     """DFlash2 selector path with per-row sampling over the candidate set.
 
@@ -216,11 +269,17 @@ def select_sampled(
     candidate scores and expose that sparse distribution as q.
     """
     batch, length, vocab = logits.shape
-    search_logits = (
-        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
-    )
-    candidates = top_k_indices(search_logits, selector.top_k)
-    unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    q_vocab = int(full_vocab) if full_vocab is not None else vocab
+    if vocab_ids is not None:
+        sub_cand = top_k_indices(logits, selector.top_k).astype(mx.int32)
+        unary = mx.take_along_axis(logits, sub_cand, axis=-1)
+        candidates = vocab_ids[sub_cand]
+    else:
+        search_logits = (
+            logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+        )
+        candidates = top_k_indices(search_logits, selector.top_k)
+        unary = mx.take_along_axis(search_logits, candidates, axis=-1)
     projected = selector.hidden_projection(hidden)
     predecessor = anchors.reshape(-1)
     tokens = [[] for _ in range(batch)]
@@ -251,7 +310,7 @@ def select_sampled(
         if not densities[index]:
             continue
         rows = mx.concatenate(densities[index])  # (length, top_k)
-        q = mx.full((length, vocab), -float("inf"), dtype=mx.float32)
+        q = mx.full((length, q_vocab), -float("inf"), dtype=mx.float32)
         q = mx.put_along_axis(q, candidates[index], rows, axis=-1)
         accept[index] = [q[position] for position in range(length)]
     return [

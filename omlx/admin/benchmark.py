@@ -406,6 +406,7 @@ _UPLOADED_SETTING_FIELDS = (
     "dflash_draft_window_size",
     "dflash_block_size",
     "dflash_verify_mode",
+    "dflash_draft_vocab",
     "mtp_enabled",
     "mtp_adaptive_max_depth",
     "mtp_fixed_depth",

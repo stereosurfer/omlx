@@ -6437,10 +6437,21 @@ class Scheduler:
             request.request_id, [layer[:, keep_from:] for layer in hidden], position
         )
 
-    def _dflash_bind_uid(self, request_id: str, uid: int) -> None:
+    def _dflash_bind_uid(
+        self,
+        request_id: str,
+        uid: int,
+        prompt_tokens: Sequence[int] | None = None,
+    ) -> None:
         drafter = _block_drafter_for(self.model)
         if drafter is not None:
-            drafter.bind_uid(request_id, uid)
+            if (
+                prompt_tokens is not None
+                and getattr(drafter, "draft_vocab_head", None) is not None
+            ):
+                drafter.bind_uid(request_id, uid, prompt_tokens=prompt_tokens)
+            else:
+                drafter.bind_uid(request_id, uid)
 
     def _clear_request_admission_bookkeeping(self, request_id: str) -> None:
         _mtp_priming.release_request(getattr(self, "model", None), request_id)
@@ -8262,7 +8273,11 @@ class Scheduler:
             try:
                 _register_uid_rows(self.model, uids, [state.sampler], [per_row_lps])
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
-                self._dflash_bind_uid(request.request_id, uid)
+                self._dflash_bind_uid(
+                    request.request_id,
+                    uid,
+                    prompt_tokens=getattr(request, "prompt_token_ids", None),
+                )
                 if hasattr(self.model, "register_rope_delta"):
                     self.model.register_rope_delta(uid, request.rope_deltas)
                 _mark_text_positions(self.model, request, uid)
@@ -15130,7 +15145,11 @@ class Scheduler:
                 _register_uid_rows(self.model, uids, [sampler], [per_row_lps])
                 uid = uids[0]
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
-                self._dflash_bind_uid(request.request_id, uid)
+                self._dflash_bind_uid(
+                    request.request_id,
+                    uid,
+                    prompt_tokens=getattr(request, "prompt_token_ids", None),
+                )
                 self.request_id_to_uid[request.request_id] = uid
                 self.uid_to_request_id[uid] = request.request_id
                 now = time.monotonic()

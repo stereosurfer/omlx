@@ -529,6 +529,7 @@ class ModelSettingsRequest(BaseModel):
     dflash_draft_window_size: int | None = None
     dflash_block_size: int | None = None
     dflash_verify_mode: str | None = None
+    dflash_draft_vocab: str | bool | None = None
     # Native MTP (mlx-lm PR 990 / PR 15 monkey-patch)
     mtp_enabled: bool | None = None
     # VLM MTP speculative decoding via external assistant drafter (mlx-vlm 191d7c8+)
@@ -1200,6 +1201,7 @@ def _sanitize_diffusion_settings_dict(settings: dict) -> None:
         "dflash_draft_window_size",
         "dflash_block_size",
         "dflash_verify_mode",
+        "dflash_draft_vocab",
         "vlm_mtp_draft_model",
         "vlm_mtp_draft_block_size",
         "lora_adapter",
@@ -1302,6 +1304,7 @@ def _sanitize_diffusion_model_settings(settings) -> None:
     settings.dflash_draft_window_size = None
     settings.dflash_block_size = None
     settings.dflash_verify_mode = None
+    settings.dflash_draft_vocab = None
     settings.mtp_enabled = False
     settings.vlm_mtp_enabled = False
     settings.vlm_mtp_draft_model = None
@@ -3622,6 +3625,14 @@ async def update_model_settings(
         )
     if "dflash_verify_mode" in sent:
         current_settings.dflash_verify_mode = request.dflash_verify_mode
+    if "dflash_draft_vocab" in sent:
+        value = request.dflash_draft_vocab
+        if isinstance(value, bool):
+            current_settings.dflash_draft_vocab = "1" if value else "0"
+        elif value is not None:
+            current_settings.dflash_draft_vocab = str(value).strip() or None
+        else:
+            current_settings.dflash_draft_vocab = None
 
     # Native MTP (mlx-lm PR 990 / PR 15 monkey-patch)
     if "mtp_enabled" in sent:
@@ -3864,6 +3875,7 @@ async def update_model_settings(
         or "dflash_draft_window_size" in sent
         or "dflash_block_size" in sent
         or "dflash_verify_mode" in sent
+        or "dflash_draft_vocab" in sent
         # trust_remote_code is plumbed at model load time; toggling it on
         # an already-loaded engine has no effect until reload.
         or "trust_remote_code" in sent

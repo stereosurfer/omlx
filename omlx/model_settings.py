@@ -458,6 +458,9 @@ class ModelSettings:
             Lightning MTP depth controllers pick from measured cost and
             acceptance; "dflash" and "off" verify the whole block. A stored
             "ddtree" from older versions loads as "adaptive".
+        dflash_draft_vocab: Opt-in DFlash2 draft vocabulary subsetting
+            ("1"/"auto", "0"/"off", or path to a Basalt-format draft-vocab
+            file; None = off unless ``OMLX_DFLASH_DRAFT_VOCAB`` is set).
         mtp_enabled: Enable native multi-token prediction (mlx-lm PR 990 / PR 15 monkey-patch).
             When True, BatchGenerator uses MTP draft+verify for singleton decode and
             for multi-row decode batches whose cache positions are aligned. Unaligned
@@ -610,6 +613,7 @@ class ModelSettings:
     dflash_draft_window_size: Optional[int] = None
     dflash_block_size: Optional[int] = None
     dflash_verify_mode: Optional[str] = None  # "adaptive" | "dflash" | "off"
+    dflash_draft_vocab: Optional[str] = None  # "1" | "auto" | "0" | "off" | path
 
     # Lightning MTP uses the embedded head for single and concurrent requests.
     # Equal-depth rows share target verification when supported by the backbone;
@@ -688,6 +692,10 @@ class ModelSettings:
         # The ddtree verify mode was removed; stored settings run as adaptive.
         if self.dflash_verify_mode == "ddtree":
             self.dflash_verify_mode = "adaptive"
+        if isinstance(self.dflash_draft_vocab, bool):
+            self.dflash_draft_vocab = "1" if self.dflash_draft_vocab else "0"
+        elif self.dflash_draft_vocab is not None:
+            self.dflash_draft_vocab = str(self.dflash_draft_vocab).strip() or None
         if a8_prefill_on(self) and self.a8_prefill_min_tokens < 1:
             raise ValueError("a8_prefill_min_tokens must be at least 1")
         # Both accelerate the same Qwen3.5 prefill projections by wrapping

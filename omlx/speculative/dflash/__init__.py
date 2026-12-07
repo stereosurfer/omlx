@@ -34,6 +34,7 @@ from mlx_vlm.utils import get_model_path
 
 from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches import qwen35_packed_linear
+from .draft_vocab import DraftVocabHead, resolve_draft_vocab_path
 from .drafter import DFlashDrafter
 from .variants import apply_partial_rope, load_mask_embedding
 
@@ -264,6 +265,7 @@ def load_dflash_drafter(
     quant_group_size: int = 64,
     verify_mode: str | None = None,
     window_size: int | None = None,
+    draft_vocab: str | bool | None = None,
 ) -> DFlashDrafter:
     """Load a DFlash checkpoint through mlx-vlm and bind it to ``target_model``.
 
@@ -355,6 +357,29 @@ def load_dflash_drafter(
         if softcap_mode == "after_correction"
         else None
     )
+    draft_vocab_head = None
+    lm_cfg = getattr(language_model, "config", None)
+    target_cfg = getattr(target_model, "config", None)
+    target_model_type = (
+        getattr(language_model, "model_type", None)
+        or (lm_cfg.get("model_type") if isinstance(lm_cfg, dict) else getattr(lm_cfg, "model_type", None))
+        or (target_cfg.get("model_type") if isinstance(target_cfg, dict) else getattr(target_cfg, "model_type", None))
+    )
+    vocab_path = resolve_draft_vocab_path(draft_vocab, model_type=target_model_type)
+    if vocab_path is not None:
+        try:
+            draft_vocab_head = DraftVocabHead.from_path(
+                model,
+                vocab_path,
+                valid_vocab_size=valid_vocab_size,
+            )
+        except Exception as exc:
+            logger.warning(
+                "DFlash draft_vocab load failed (%s): %s -- falling back to full lm_head",
+                vocab_path,
+                exc,
+            )
+            draft_vocab_head = None
     drafter = DFlashDrafter(
         model,
         block_size=block,
@@ -365,17 +390,19 @@ def load_dflash_drafter(
         mask_embedding=mask_embedding,
         post_softcap=post_softcap,
         valid_vocab_size=valid_vocab_size,
+        draft_vocab_head=draft_vocab_head,
     )
     if getattr(language_model, "model_type", None) == "qwen4_moe_text":
         drafter.context_copy = True
         drafter.wide_after_one_window = True
     logger.info(
-        "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
+        "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s draft_vocab=%s",
         path,
         drafter.kind,
         block,
         drafter.adaptive,
         drafter.target_layer_ids,
+        len(draft_vocab_head.base_ids) if draft_vocab_head is not None else "full",
     )
     return drafter
 

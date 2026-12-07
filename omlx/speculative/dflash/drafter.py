@@ -17,6 +17,7 @@ from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from . import kernels, selection, variants
 from .depth import DepthStats, DraftDepthController
+from .draft_vocab import DraftVocabHead
 
 # Finished requests whose drafter context stays available for prefix hits.
 _KEPT_REQUESTS = 32
@@ -54,6 +55,7 @@ class _RowContext:
     history: list[mx.array] = field(default_factory=list)
     history_len: int = 0
     history_end: int | None = None
+    dyn_vocab: Any = None
 
 
 @dataclass
@@ -122,6 +124,7 @@ class DFlashDrafter:
         mask_embedding: mx.array | None = None,
         post_softcap: float | None = None,
         valid_vocab_size: int | None = None,
+        draft_vocab_head: DraftVocabHead | None = None,
     ):
         self.model = model
         self.source_path = source_path
@@ -132,6 +135,7 @@ class DFlashDrafter:
         self.mask_embedding = mask_embedding
         self.post_softcap = float(post_softcap) if post_softcap else None
         self.valid_vocab_size = int(valid_vocab_size) if valid_vocab_size else None
+        self.draft_vocab_head = draft_vocab_head
         self.target_layer_ids: list[int] = [
             int(i) for i in model.config.target_layer_ids
         ]
@@ -157,6 +161,7 @@ class DFlashDrafter:
         self._request_starts: dict[str, int] = {}
         self._request_seed_dropped: dict[str, int] = {}
         self._request_restored: dict[str, tuple[mx.array, int]] = {}
+        self._request_prompt_tokens: dict[str, list[int]] = {}
         self._request_uids: dict[str, Any] = {}
         self._uid_requests: dict[Any, str] = {}
         # Contexts of rows the batch released, until the scheduler names
@@ -348,6 +353,9 @@ class DFlashDrafter:
         prefill resumed after a pause keeps what its first attempt captured.
         """
         cached = int(cached)
+        if self.draft_vocab_head is not None and prompt_tokens:
+            limit = self.draft_vocab_head.prompt_tail_limit
+            self._request_prompt_tokens[request_id] = list(prompt_tokens[-limit:])
         if cached <= 0 or request_id in self._request_starts:
             return 0
         self._request_starts[request_id] = cached
@@ -387,16 +395,31 @@ class DFlashDrafter:
             return take
         return 0
 
-    def bind_uid(self, request_id: str, uid: Any) -> None:
+    def bind_uid(
+        self,
+        request_id: str,
+        uid: Any,
+        *,
+        prompt_tokens: Sequence[int] | None = None,
+    ) -> None:
         self._request_uids[request_id] = uid
         self._uid_requests[uid] = request_id
+        queued_prompt = self._request_prompt_tokens.pop(request_id, None)
+        tokens_to_seed = prompt_tokens if prompt_tokens is not None else queued_prompt
         restored = self._request_restored.pop(request_id, None)
         start = self._request_starts.pop(request_id, None)
         seeds = self._request_seeds.pop(request_id, None)
         dropped = self._request_seed_dropped.pop(request_id, 0)
-        if restored is None and not seeds and start is None:
+        if (
+            restored is None
+            and not seeds
+            and start is None
+            and not (self.draft_vocab_head is not None and tokens_to_seed)
+        ):
             return
         row = self._row(uid)
+        if self.draft_vocab_head is not None and tokens_to_seed:
+            self._ensure_row_dyn_vocab(row).seed_prompt(tokens_to_seed)
         if restored is not None:
             row.restored, start = restored
             row.end = start + int(row.restored.shape[1])
@@ -421,6 +444,7 @@ class DFlashDrafter:
         self._request_starts.pop(request_id, None)
         self._request_seed_dropped.pop(request_id, None)
         self._request_restored.pop(request_id, None)
+        self._request_prompt_tokens.pop(request_id, None)
         uid = self._request_uids.pop(request_id, None)
         if uid is None:
             return
@@ -508,7 +532,38 @@ class DFlashDrafter:
         self._request_starts.clear()
         self._request_seed_dropped.clear()
         self._request_restored.clear()
+        self._request_prompt_tokens.clear()
         self._kept.clear()
+
+    def _ensure_row_dyn_vocab(self, row: _RowContext):
+        if row.dyn_vocab is None and self.draft_vocab_head is not None:
+            row.dyn_vocab = self.draft_vocab_head.new_tracker()
+        return row.dyn_vocab
+
+    def _record_row_tokens(
+        self,
+        row: _RowContext,
+        gen_batch: Any,
+        uid: Any,
+        *,
+        extra_tokens: Sequence[int] | None = None,
+    ) -> None:
+        if self.draft_vocab_head is None:
+            return
+        tracker = self._ensure_row_dyn_vocab(row)
+        batch_tokens = getattr(gen_batch, "tokens", None) if gen_batch is not None else None
+        if batch_tokens:
+            row_idx = 0
+            uids = getattr(gen_batch, "uids", None)
+            if uids is not None and len(batch_tokens) > 1:
+                try:
+                    row_idx = list(uids).index(uid)
+                except ValueError:
+                    row_idx = 0
+            if 0 <= row_idx < len(batch_tokens):
+                tracker.update_from_history(batch_tokens[row_idx])
+        if extra_tokens:
+            tracker.add_tokens(extra_tokens)
 
     def _remember(self, row: _RowContext, context: mx.array) -> None:
         """Keep the newest ring_slots projected rows of a fed context."""
@@ -548,6 +603,13 @@ class DFlashDrafter:
                 pending[0] if len(pending) == 1 else mx.concatenate(pending, axis=1)
             )
             anchor = committed.reshape(-1)[-1:].astype(mx.int32)
+            if self.draft_vocab_head is not None:
+                extra = (
+                    [int(t) for t in committed.reshape(-1).tolist()]
+                    if committed is not None
+                    else None
+                )
+                self._record_row_tokens(row, gen_batch, state.uid, extra_tokens=extra)
             # Stochastic rows draw proposals from a per-row sampler; the
             # normalized draft distribution feeds Leviathan acceptance.
             sampler = None
@@ -615,6 +677,8 @@ class DFlashDrafter:
             sampler = None
             if gen_batch is not None and not bg._is_greedy(gen_batch):
                 sampler = bg._resolve_draft_sampler(gen_batch, state)
+            if self.draft_vocab_head is not None:
+                self._record_row_tokens(row, gen_batch, state.uid)
             draft_rows.append(
                 (state, row, context, anchor.reshape(1).astype(mx.int32), sampler)
             )
@@ -660,6 +724,12 @@ class DFlashDrafter:
                 row, pre.contexts[idx][:, : pre.unfed[idx] + int(count)]
             )
             tokens, accept_lps = pre.proposals[idx]
+            if self.draft_vocab_head is not None:
+                accepted_n = max(0, int(count) - 1)
+                if accepted_n and getattr(state, "drafts", None) is not None:
+                    self._ensure_row_dyn_vocab(row).add_tokens(
+                        [int(t) for t in state.drafts[:accepted_n].reshape(-1).tolist()]
+                    )
             self._commit_proposals(state, tokens, accept_lps)
 
     def discard_predraft(self) -> None:
@@ -993,7 +1063,17 @@ class DFlashDrafter:
         draft_hidden = model.norm(h) if anchor_slot else model.norm(h)[:, 1:]
         if wide:
             draft_hidden = draft_hidden.astype(dtype)
-        if self.post_softcap:
+        vocab_ids: mx.array | None = None
+        full_vocab: int | None = None
+        if self.draft_vocab_head is not None:
+            dyn_tuple = self.draft_vocab_head.union_rows(
+                [row.dyn_vocab for _, row, *_ in rows]
+            )
+            logits, vocab_ids = self.draft_vocab_head.logits(
+                draft_hidden, dyn_tuple, post_softcap=self.post_softcap
+            )
+            full_vocab = self.draft_vocab_head.full_vocab
+        elif self.post_softcap:
             logits = model.lm_head(draft_hidden) * float(
                 getattr(model.config, "output_multiplier", 1.0)
             )
@@ -1014,7 +1094,14 @@ class DFlashDrafter:
                     newest = mx.take_along_axis(h_ctx, last[:, None, None], axis=1)
                     held = [1] * batch
                 prepare(draft_hidden, newest, held, uids)
-            proposals = selection.select_markov(markov, logits, anchors, samplers)
+            proposals = selection.select_markov(
+                markov,
+                logits,
+                anchors,
+                samplers,
+                vocab_ids=vocab_ids,
+                full_vocab=full_vocab,
+            )
         elif selector is not None and selection.fused_select_eligible(
             selector, draft_hidden
         ):
@@ -1026,9 +1113,23 @@ class DFlashDrafter:
                 samplers,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
+                vocab_ids=vocab_ids,
+                full_vocab=full_vocab,
             )
         elif all(sampler is None for sampler in samplers):
-            if selector is not None:
+            if selector is not None and vocab_ids is not None:
+                proposals = selection.select_sampled(
+                    selector,
+                    draft_hidden,
+                    logits,
+                    anchors,
+                    samplers,
+                    post_softcap=self.post_softcap,
+                    valid_vocab_size=self.valid_vocab_size,
+                    vocab_ids=vocab_ids,
+                    full_vocab=full_vocab,
+                )
+            elif selector is not None:
                 search_logits = (
                     logits[..., : self.valid_vocab_size]
                     if self.valid_vocab_size is not None
@@ -1037,9 +1138,12 @@ class DFlashDrafter:
                 tokens = selector.select(
                     draft_hidden, search_logits, anchors, selection.greedy_proposals
                 )
+                proposals = [(tokens[i : i + 1], []) for i in range(batch)]
             else:
                 tokens = selection.greedy_proposals(logits)
-            proposals = [(tokens[i : i + 1], []) for i in range(batch)]
+                if vocab_ids is not None:
+                    tokens = vocab_ids[tokens]
+                proposals = [(tokens[i : i + 1], []) for i in range(batch)]
         elif selector is not None:
             proposals = selection.select_sampled(
                 selector,
@@ -1049,9 +1153,16 @@ class DFlashDrafter:
                 samplers,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
+                vocab_ids=vocab_ids,
+                full_vocab=full_vocab,
             )
         else:
-            proposals = selection.sample_positions(logits, samplers)
+            proposals = selection.sample_positions(
+                logits,
+                samplers,
+                vocab_ids=vocab_ids,
+                full_vocab=full_vocab,
+            )
         if not commit:
             self._predraft = _Predraft(
                 uids=tuple(uids),

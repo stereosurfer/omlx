@@ -1507,6 +1507,7 @@ class EnginePool:
             add("dflash_draft_window_size", data.get("dflash_draft_window_size"))
             add("dflash_block_size", data.get("dflash_block_size"))
             add("dflash_verify_mode", data.get("dflash_verify_mode"))
+            add("dflash_draft_vocab", data.get("dflash_draft_vocab"))
 
         vlm_mtp_active = bool(data.get("vlm_mtp_enabled", False)) and has_value(
             "vlm_mtp_draft_model"
@@ -4721,6 +4722,7 @@ class EnginePool:
                         window_size=getattr(
                             model_settings, "dflash_draft_window_size", None
                         ),
+                        draft_vocab=getattr(model_settings, "dflash_draft_vocab", None),
                     )
 
                 loop = asyncio.get_running_loop()
