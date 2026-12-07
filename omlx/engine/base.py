@@ -229,6 +229,7 @@ class GenerationOutput:
     generated_at: Optional[float] = None
     generated_until: Optional[float] = None
     first_token_at: Optional[float] = None
+    effective_loop_passes: Optional[int] = None
     # Internal scheduler trace populated only by local benchmark requests.
     benchmark_prefill_chunks: List[int] = field(default_factory=list)
     benchmark_requested_steps: List[int] = field(default_factory=list)
