@@ -1696,12 +1696,14 @@ def detect_output_parser(
                 create_session=lambda session_tokenizer, _ids=qwen4_ids: Qwen4OutputParserSession(
                     session_tokenizer,
                     resolve_qwen4_special_token_ids(session_tokenizer) or _ids,
+                    model_path=session_model_path,
                 ),
                 create_session_with_tools=(
                     lambda session_tokenizer, tools, _ids=qwen4_ids: Qwen4OutputParserSession(
                         session_tokenizer,
                         resolve_qwen4_special_token_ids(session_tokenizer) or _ids,
                         tools=tools,
+                        model_path=session_model_path,
                     )
                 ),
                 stop_token_ids=set(qwen4_ids.stop_ids),
