@@ -816,6 +816,7 @@ def test_client_cancel_keeps_external_prefill_progress(
 def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     mock_tokenizer, tmp_path, monkeypatch
 ):
+    monkeypatch.setenv("OMLX_SSD_NOCACHE_READ", "0")
     model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
     monkeypatch.setattr(Scheduler, "_SSD_PREFETCH_MIN_BYTES", 1)
     release = threading.Event()

@@ -414,3 +414,33 @@ def test_scheduler_skips_warm_files_when_nocache_read_enabled(monkeypatch):
     assert Scheduler._should_defer_for_ssd_prefetch(sched, req) is False
     sched.block_aware_cache.ssd_prefetch_candidates.assert_not_called()
 
+
+def test_darwin_defaults_and_kill_switches(monkeypatch):
+    """All three F_NOCACHE paths default ON on macOS and respect '=0' kill switches."""
+    from omlx.cache.safetensors_nocache import (
+        nocache_header_scan_enabled,
+        nocache_read_enabled,
+        nocache_write_enabled,
+    )
+
+    for env_name in (
+        "OMLX_SSD_NOCACHE_WRITE",
+        "OMLX_SSD_NOCACHE_HEADER_SCAN",
+        "OMLX_SSD_NOCACHE_READ",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    expected = sys.platform == "darwin"
+    assert nocache_write_enabled() is expected
+    assert nocache_header_scan_enabled() is expected
+    assert nocache_read_enabled() is expected
+
+    for env_name, getter in (
+        ("OMLX_SSD_NOCACHE_WRITE", nocache_write_enabled),
+        ("OMLX_SSD_NOCACHE_HEADER_SCAN", nocache_header_scan_enabled),
+        ("OMLX_SSD_NOCACHE_READ", nocache_read_enabled),
+    ):
+        monkeypatch.setenv(env_name, "0")
+        assert getter() is False
+
+
