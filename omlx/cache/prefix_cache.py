@@ -6,6 +6,7 @@ Provides prefix caching using PagedCacheManager for block-based storage
 with SSD persistence. oMLX only supports paged SSD-based caching.
 """
 
+import contextlib
 import logging
 import math
 import threading
@@ -3446,200 +3447,231 @@ class BlockAwarePrefixCache(CacheManager):
             )
             snapshot_drop_state: dict[str, Any] = {}
 
-            for idx, block_id in enumerate(block_table.block_ids):
-                block = self.paged_cache.allocated_blocks.get(block_id)
-                if not block:
-                    logger.debug(
-                        f"Block {block_id} not found, using {valid_block_count} "
-                        f"valid blocks ({valid_token_count} tokens)"
-                    )
-                    break  # Stop at first missing block, use valid prefix
-
-                # Load block data from paged SSD
-                if block.block_hash is None:
-                    logger.debug(
-                        f"Block {block_id} has no block_hash, "
-                        f"using {valid_block_count} valid blocks"
-                    )
-                    break  # Stop here, use valid prefix
-
-                # Load with metadata for type information
-                block_data, block_metadata = (
-                    self.paged_ssd_cache.load_block_with_metadata(
-                        block.block_hash,
-                        promote_to_hot_cache=promote_to_hot_cache,
-                    )
-                )
-                if block_data is None:
-                    logger.debug(
-                        f"Failed to load block {block_id} from tiered cache, "
-                        f"using {valid_block_count} valid blocks"
-                    )
-                    # Remove failed block from hash cache to prevent future false hits
-                    if block.block_hash is not None:
-                        self.paged_cache.cached_block_hash_to_block.pop(
-                            block.block_hash, block.block_id
-                        )
-                        self.paged_cache._notify_hash_dropped(block.block_hash)
-                        logger.debug(
-                            f"Removed missing block {block_id} from hash cache"
-                        )
-                    break  # Stop here, use valid prefix
-
-                # Validate model_name to prevent cross-model cache contamination
-                if block_metadata:
-                    block_model_name = block_metadata.get("model_name", "")
-                    current_model_name = self.paged_cache.model_name
-
-                    # If current model has a name, validate against block's model
-                    if current_model_name:
-                        if not block_model_name:
-                            # Block was saved without model_name (old cache), skip it
-                            logger.warning(
-                                f"Block has no model_name (legacy cache), "
-                                f"current model is '{current_model_name}'. Invalidating cache hit."
-                            )
-                            self._forget_incompatible_ssd_block(block.block_hash)
-                            break  # Stop here, don't use this block
-                        elif block_model_name != current_model_name:
-                            # Block is from a different model
-                            logger.warning(
-                                f"Cache model mismatch: block is for '{block_model_name}', "
-                                f"current model is '{current_model_name}'. Invalidating cache hit."
-                            )
-                            self._forget_incompatible_ssd_block(block.block_hash)
-                            break  # Stop here, don't use this block
-
-                    # Validate num_layers to catch cross-model cache issues
-                    block_num_layers = block_metadata.get("num_layers", 0)
-                    if self.expected_num_layers > 0 and block_num_layers > 0:
-                        if block_num_layers != self.expected_num_layers:
-                            logger.warning(
-                                f"Cache layer count mismatch: block has {block_num_layers} layers, "
-                                f"expected {self.expected_num_layers}. Invalidating cache hit."
-                            )
-                            self._forget_incompatible_ssd_block(block.block_hash)
-                            break  # Stop here, don't use this block
-
-                    if "block_size" in block_metadata:
-                        block_size = block_metadata.get("block_size", 0)
-                        if block_size and block_size != self.block_size:
-                            logger.warning(
-                                f"Cache block size mismatch: block has block_size={block_size}, "
-                                f"expected {self.block_size}. Invalidating cache hit."
-                            )
-                            self._forget_incompatible_ssd_block(block.block_hash)
-                            break  # Stop here, don't use this block
-                        if not block_size and self.block_size:
-                            logger.warning(
-                                "Block has no block_size metadata (legacy cache), "
-                                f"current block_size is {self.block_size}. Invalidating cache hit."
-                            )
-                            self._forget_incompatible_ssd_block(block.block_hash)
-                            break  # Stop here, don't use this block
-
-                # Extract type info from block metadata
-                if block_metadata:
-                    block_layer_cache_types = block_metadata.get("layer_cache_types")
-                    if layer_cache_types is None:
-                        layer_cache_types = block_layer_cache_types
-                    elif (
-                        block_layer_cache_types is not None
-                        and self._canonical_layer_cache_types(block_layer_cache_types)
-                        != self._canonical_layer_cache_types(layer_cache_types)
-                    ):
-                        logger.warning(
-                            "Cache layer type mismatch at block %s: got %s, "
-                            "expected %s. Truncating cached prefix before this "
-                            "block.",
-                            block_id,
-                            block_layer_cache_types,
-                            layer_cache_types,
-                        )
-                        self._forget_incompatible_ssd_block(
-                            block.block_hash, block.block_id
-                        )
-                        break
-
-                    # Expectation-gated signature fields (TurboQuant depth,
-                    # CacheList sub composition). Hot-cache / pending-write
-                    # loads bypass the manager's index-scan compatibility
-                    # check, so the restore loop must gate them here.
-                    signature_gate = getattr(
-                        self.paged_ssd_cache, "is_signature_compatible", None
-                    )
-                    if callable(signature_gate) and not signature_gate(
-                        block_metadata.get("cache_signature", "")
-                    ):
-                        mismatch_reason = (
-                            "TurboQuant depth or CacheList sub composition"
-                        )
-                        reason_getter = getattr(
-                            self.paged_ssd_cache,
-                            "signature_mismatch_reason",
-                            None,
-                        )
-                        if callable(reason_getter):
-                            candidate = reason_getter(
-                                block_metadata.get("cache_signature", "")
-                            )
-                            if isinstance(candidate, str) and candidate:
-                                mismatch_reason = candidate
-                        logger.warning(
-                            "Cache signature mismatch at block %s: %s. "
-                            "Truncating cached prefix before this block.",
-                            block_id,
-                            mismatch_reason,
-                        )
-                        self._forget_incompatible_ssd_block(
-                            block.block_hash, block.block_id
-                        )
-                        break
-
-                    # Track meta_states from first and last blocks
-                    # Non-sliceable caches (RotatingKVCache) need last block's meta_state
-                    block_layer_meta_states = block_metadata.get("layer_meta_states")
-                    if first_block_meta_states is None:
-                        first_block_meta_states = block_layer_meta_states
-                    # Always update last to track the most recent
-                    last_block_meta_states = block_layer_meta_states
-                    all_block_meta_states.append(block_layer_meta_states)
-                else:
-                    # A block that loads with data but no metadata at all
-                    # cannot be trusted: it skipped every per-block validation
-                    # gate above (model_name, num_layers, block_size, layer
-                    # types), and continuing would leave the first/last
-                    # meta_state trackers stale (pairing this block's tensors
-                    # with an earlier block's meta). Truncate the chain here
-                    # and use the valid prefix, like the load-failure path.
-                    logger.warning(
-                        f"Block {block_id} loaded without metadata. "
-                        f"Truncating cached prefix before this block "
-                        f"({valid_block_count} valid blocks)."
-                    )
-                    self._forget_incompatible_ssd_block(
-                        block.block_hash, block.block_id
-                    )
+            ordered_hashes: list[bytes] = []
+            for bid in block_table.block_ids:
+                blk = self.paged_cache.allocated_blocks.get(bid)
+                if not blk or blk.block_hash is None:
                     break
+                ordered_hashes.append(blk.block_hash)
 
-                # Validate loaded data (pass cache types for hybrid models)
-                if not self._validate_block_cache_data(block_data, layer_cache_types):
-                    logger.debug(
-                        f"Block {block_id} has invalid layer data from tiered cache, "
-                        f"using {valid_block_count} valid blocks"
-                    )
-                    break  # Stop here, use valid prefix
+            opener = getattr(self.paged_ssd_cache, "open_raw_prefetch_window", None)
+            prefetch_stack = contextlib.ExitStack()
+            try:
+                prefetcher = (
+                    prefetch_stack.enter_context(opener(ordered_hashes))
+                    if callable(opener)
+                    else None
+                )
+                for idx, block_id in enumerate(block_table.block_ids):
+                    block = self.paged_cache.allocated_blocks.get(block_id)
+                    if not block:
+                        logger.debug(
+                            f"Block {block_id} not found, using {valid_block_count} "
+                            f"valid blocks ({valid_token_count} tokens)"
+                        )
+                        break  # Stop at first missing block, use valid prefix
 
-                if bound_transient:
-                    all_block_data.append(list(block_data))
-                    self._drop_superseded_arrays_snapshots(
-                        all_block_data, layer_cache_types, snapshot_drop_state
+                    # Load block data from paged SSD
+                    if block.block_hash is None:
+                        logger.debug(
+                            f"Block {block_id} has no block_hash, "
+                            f"using {valid_block_count} valid blocks"
+                        )
+                        break  # Stop here, use valid prefix
+
+                    # Load with metadata for type information
+                    prefetched = (
+                        prefetcher.pop(block.block_hash)
+                        if prefetcher is not None
+                        else None
                     )
-                    self._flush_restore_pool_if_over(flush_bytes)
-                else:
-                    all_block_data.append(block_data)
-                valid_block_count += 1
-                valid_token_count += block.token_count
+                    if prefetched is not None:
+                        block_data, block_metadata = (
+                            self.paged_ssd_cache.load_block_with_metadata(
+                                block.block_hash,
+                                promote_to_hot_cache=promote_to_hot_cache,
+                                _prefetched_raw=prefetched,
+                            )
+                        )
+                    else:
+                        block_data, block_metadata = (
+                            self.paged_ssd_cache.load_block_with_metadata(
+                                block.block_hash,
+                                promote_to_hot_cache=promote_to_hot_cache,
+                            )
+                        )
+                    if block_data is None:
+                        logger.debug(
+                            f"Failed to load block {block_id} from tiered cache, "
+                            f"using {valid_block_count} valid blocks"
+                        )
+                        # Remove failed block from hash cache to prevent future false hits
+                        if block.block_hash is not None:
+                            self.paged_cache.cached_block_hash_to_block.pop(
+                                block.block_hash, block.block_id
+                            )
+                            self.paged_cache._notify_hash_dropped(block.block_hash)
+                            logger.debug(
+                                f"Removed missing block {block_id} from hash cache"
+                            )
+                        break  # Stop here, use valid prefix
+
+                    # Validate model_name to prevent cross-model cache contamination
+                    if block_metadata:
+                        block_model_name = block_metadata.get("model_name", "")
+                        current_model_name = self.paged_cache.model_name
+
+                        # If current model has a name, validate against block's model
+                        if current_model_name:
+                            if not block_model_name:
+                                # Block was saved without model_name (old cache), skip it
+                                logger.warning(
+                                    f"Block has no model_name (legacy cache), "
+                                    f"current model is '{current_model_name}'. Invalidating cache hit."
+                                )
+                                self._forget_incompatible_ssd_block(block.block_hash)
+                                break  # Stop here, don't use this block
+                            elif block_model_name != current_model_name:
+                                # Block is from a different model
+                                logger.warning(
+                                    f"Cache model mismatch: block is for '{block_model_name}', "
+                                    f"current model is '{current_model_name}'. Invalidating cache hit."
+                                )
+                                self._forget_incompatible_ssd_block(block.block_hash)
+                                break  # Stop here, don't use this block
+
+                        # Validate num_layers to catch cross-model cache issues
+                        block_num_layers = block_metadata.get("num_layers", 0)
+                        if self.expected_num_layers > 0 and block_num_layers > 0:
+                            if block_num_layers != self.expected_num_layers:
+                                logger.warning(
+                                    f"Cache layer count mismatch: block has {block_num_layers} layers, "
+                                    f"expected {self.expected_num_layers}. Invalidating cache hit."
+                                )
+                                self._forget_incompatible_ssd_block(block.block_hash)
+                                break  # Stop here, don't use this block
+
+                        if "block_size" in block_metadata:
+                            block_size = block_metadata.get("block_size", 0)
+                            if block_size and block_size != self.block_size:
+                                logger.warning(
+                                    f"Cache block size mismatch: block has block_size={block_size}, "
+                                    f"expected {self.block_size}. Invalidating cache hit."
+                                )
+                                self._forget_incompatible_ssd_block(block.block_hash)
+                                break  # Stop here, don't use this block
+                            if not block_size and self.block_size:
+                                logger.warning(
+                                    "Block has no block_size metadata (legacy cache), "
+                                    f"current block_size is {self.block_size}. Invalidating cache hit."
+                                )
+                                self._forget_incompatible_ssd_block(block.block_hash)
+                                break  # Stop here, don't use this block
+
+                    # Extract type info from block metadata
+                    if block_metadata:
+                        block_layer_cache_types = block_metadata.get("layer_cache_types")
+                        if layer_cache_types is None:
+                            layer_cache_types = block_layer_cache_types
+                        elif (
+                            block_layer_cache_types is not None
+                            and self._canonical_layer_cache_types(block_layer_cache_types)
+                            != self._canonical_layer_cache_types(layer_cache_types)
+                        ):
+                            logger.warning(
+                                "Cache layer type mismatch at block %s: got %s, "
+                                "expected %s. Truncating cached prefix before this "
+                                "block.",
+                                block_id,
+                                block_layer_cache_types,
+                                layer_cache_types,
+                            )
+                            self._forget_incompatible_ssd_block(
+                                block.block_hash, block.block_id
+                            )
+                            break
+
+                        # Expectation-gated signature fields (TurboQuant depth,
+                        # CacheList sub composition). Hot-cache / pending-write
+                        # loads bypass the manager's index-scan compatibility
+                        # check, so the restore loop must gate them here.
+                        signature_gate = getattr(
+                            self.paged_ssd_cache, "is_signature_compatible", None
+                        )
+                        if callable(signature_gate) and not signature_gate(
+                            block_metadata.get("cache_signature", "")
+                        ):
+                            mismatch_reason = (
+                                "TurboQuant depth or CacheList sub composition"
+                            )
+                            reason_getter = getattr(
+                                self.paged_ssd_cache,
+                                "signature_mismatch_reason",
+                                None,
+                            )
+                            if callable(reason_getter):
+                                candidate = reason_getter(
+                                    block_metadata.get("cache_signature", "")
+                                )
+                                if isinstance(candidate, str) and candidate:
+                                    mismatch_reason = candidate
+                            logger.warning(
+                                "Cache signature mismatch at block %s: %s. "
+                                "Truncating cached prefix before this block.",
+                                block_id,
+                                mismatch_reason,
+                            )
+                            self._forget_incompatible_ssd_block(
+                                block.block_hash, block.block_id
+                            )
+                            break
+
+                        # Track meta_states from first and last blocks
+                        # Non-sliceable caches (RotatingKVCache) need last block's meta_state
+                        block_layer_meta_states = block_metadata.get("layer_meta_states")
+                        if first_block_meta_states is None:
+                            first_block_meta_states = block_layer_meta_states
+                        # Always update last to track the most recent
+                        last_block_meta_states = block_layer_meta_states
+                        all_block_meta_states.append(block_layer_meta_states)
+                    else:
+                        # A block that loads with data but no metadata at all
+                        # cannot be trusted: it skipped every per-block validation
+                        # gate above (model_name, num_layers, block_size, layer
+                        # types), and continuing would leave the first/last
+                        # meta_state trackers stale (pairing this block's tensors
+                        # with an earlier block's meta). Truncate the chain here
+                        # and use the valid prefix, like the load-failure path.
+                        logger.warning(
+                            f"Block {block_id} loaded without metadata. "
+                            f"Truncating cached prefix before this block "
+                            f"({valid_block_count} valid blocks)."
+                        )
+                        self._forget_incompatible_ssd_block(
+                            block.block_hash, block.block_id
+                        )
+                        break
+
+                    # Validate loaded data (pass cache types for hybrid models)
+                    if not self._validate_block_cache_data(block_data, layer_cache_types):
+                        logger.debug(
+                            f"Block {block_id} has invalid layer data from tiered cache, "
+                            f"using {valid_block_count} valid blocks"
+                        )
+                        break  # Stop here, use valid prefix
+
+                    if bound_transient:
+                        all_block_data.append(list(block_data))
+                        self._drop_superseded_arrays_snapshots(
+                            all_block_data, layer_cache_types, snapshot_drop_state
+                        )
+                        self._flush_restore_pool_if_over(flush_bytes)
+                    else:
+                        all_block_data.append(block_data)
+                    valid_block_count += 1
+                    valid_token_count += block.token_count
+            finally:
+                prefetch_stack.close()
 
             if bound_transient and snapshot_drop_state:
                 dropped_count = snapshot_drop_state.get("dropped", 0)

@@ -30,7 +30,8 @@ import threading
 import time
 import uuid
 import weakref
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,19 @@ from .interface import CacheManager
 from .pooling_delta import (
     POOLING_CACHE_DELTA_CLASS,
     POOLING_CACHE_DELTA_FORMAT_VERSION,
+)
+from .safetensors_nocache import (
+    RawSafetensorsPayload,
+    UnsupportedSafetensorsDtypeError,
+    load_safetensors_nocache,
+    materialize_safetensors_to_mx,
+    nocache_header_scan_enabled,
+    nocache_read_enabled,
+    nocache_read_workers,
+    nocache_write_enabled,
+    read_safetensors_metadata_nocache,
+    read_safetensors_raw_nocache,
+    write_safetensors_nocache,
 )
 from .stats import PagedSSDCacheStats
 
@@ -1143,6 +1157,9 @@ def _write_safetensors_no_mx(
     Returns:
         Total file size in bytes.
     """
+    if nocache_write_enabled():
+        return write_safetensors_nocache(path, tensors_raw, metadata)
+
     offset = 0
     header_tensors = {}
     all_data = []
@@ -1889,6 +1906,92 @@ _SSD_DIRECTORIES: weakref.WeakValueDictionary[Path, _SSDDirectory] = (
     weakref.WeakValueDictionary()
 )
 _SSD_DIRECTORIES_LOCK = threading.Lock()
+
+
+class _PrefetchResult:
+    """Result holder for a bounded pread prefetch task."""
+
+    __slots__ = ("payload", "error")
+
+    def __init__(
+        self,
+        payload: RawSafetensorsPayload | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        self.payload = payload
+        self.error = error
+
+
+class _BoundedRawPrefetcher:
+    """Sliding-window ThreadPoolExecutor prefetching cold safetensors bytes via pread."""
+
+    def __init__(self, items: list[tuple[bytes, Path]], max_workers: int) -> None:
+        self._pending: deque[tuple[bytes, Path]] = deque(items)
+        self._max_workers = max(1, int(max_workers))
+        self._executor: ThreadPoolExecutor | None = None
+        self._futures: dict[bytes, Future[RawSafetensorsPayload]] = {}
+        self._closed = False
+
+    def __enter__(self) -> _BoundedRawPrefetcher:
+        self._executor = ThreadPoolExecutor(
+            max_workers=self._max_workers,
+            thread_name_prefix="ssd-nocache-read",
+        )
+        self._top_up()
+        return self
+
+    def _top_up(self) -> None:
+        if self._closed or self._executor is None:
+            return
+        while self._pending and len(self._futures) < self._max_workers:
+            bh, file_path = self._pending.popleft()
+            if bh in self._futures:
+                continue
+            self._futures[bh] = self._executor.submit(
+                read_safetensors_raw_nocache, file_path
+            )
+
+    def pop(self, block_hash: bytes) -> _PrefetchResult | None:
+        """Wait for ``block_hash`` raw buffer and replenish the prefetch window."""
+        if self._closed or self._executor is None:
+            return None
+        fut = self._futures.pop(block_hash, None)
+        if fut is None:
+            # Handle rare out-of-order request by locating item in pending queue
+            for idx, (bh, file_path) in enumerate(self._pending):
+                if bh == block_hash:
+                    del self._pending[idx]
+                    fut = self._executor.submit(read_safetensors_raw_nocache, file_path)
+                    break
+        if fut is None:
+            return None
+
+        try:
+            payload = fut.result()
+            return _PrefetchResult(payload=payload)
+        except Exception as exc:
+            return _PrefetchResult(error=exc)
+        finally:
+            self._top_up()
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self._closed = True
+        self._pending.clear()
+        for fut in list(self._futures.values()):
+            fut.cancel()
+        for fut in list(self._futures.values()):
+            if fut.cancelled():
+                continue
+            try:
+                payload = fut.result()
+            except Exception:
+                continue
+            if payload is not None:
+                payload.close()
+        self._futures.clear()
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
 
 
 class PagedSSDCacheManager(CacheManager):
@@ -3346,7 +3449,10 @@ class PagedSSDCacheManager(CacheManager):
 
         try:
             # Load just the metadata without loading tensors
-            _, metadata = mx.load(str(file_path), return_metadata=True)
+            if nocache_header_scan_enabled():
+                metadata = read_safetensors_metadata_nocache(file_path)
+            else:
+                _, metadata = mx.load(str(file_path), return_metadata=True)
 
             block_hash_hex = metadata.get("block_hash", "")
             if not block_hash_hex:
@@ -4371,6 +4477,63 @@ class PagedSSDCacheManager(CacheManager):
             arrays[name] = _restore_tensor_from_bytes(raw, dtype_str, shape)
         return arrays
 
+    def _load_safetensors_file(
+        self,
+        file_path: Path,
+        prefetched_raw: _PrefetchResult | None = None,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Load safetensors arrays and metadata using pread/nocache or mx.load."""
+        if prefetched_raw is not None:
+            if prefetched_raw.error is not None:
+                raise prefetched_raw.error
+            if prefetched_raw.payload is not None:
+                try:
+                    return materialize_safetensors_to_mx(
+                        prefetched_raw.payload, mx, _ST_DTYPE_TO_NP
+                    )
+                except UnsupportedSafetensorsDtypeError:
+                    pass
+        elif nocache_read_enabled():
+            try:
+                return load_safetensors_nocache(file_path, mx, _ST_DTYPE_TO_NP)
+            except UnsupportedSafetensorsDtypeError:
+                pass
+        return mx.load(str(file_path), return_metadata=True)
+
+    @contextlib.contextmanager
+    def open_raw_prefetch_window(self, block_hashes: list[bytes]):
+        """Context manager prefetching cold SSD safetensors bytes in parallel."""
+        if not nocache_read_enabled() or self._hot_cache_only:
+            yield None
+            return
+        workers = nocache_read_workers()
+        if workers <= 1:
+            yield None
+            return
+
+        seen: set[bytes] = set()
+        cold_items: list[tuple[bytes, Path]] = []
+        for bh in block_hashes:
+            if bh in seen:
+                continue
+            seen.add(bh)
+            if self._hot_cache_get(bh) is not None:
+                continue
+            if self._pending_write_buffer_get(bh) is not None:
+                continue
+            metadata = self._index.get(bh)
+            if metadata is None:
+                continue
+            cold_items.append((bh, metadata.file_path))
+
+        if len(cold_items) < 2:
+            yield None
+            return
+
+        prefetcher = _BoundedRawPrefetcher(cold_items, workers)
+        with prefetcher:
+            yield prefetcher
+
     def load_block(self, block_hash: bytes) -> list[Any] | None:
         """
         Load a KV cache block from SSD storage.
@@ -4459,7 +4622,7 @@ class PagedSSDCacheManager(CacheManager):
             # mx.load() in a worker thread contested Metal GPU resources
             # with the main inference thread.
             try:
-                arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+                arrays, file_metadata = self._load_safetensors_file(file_path)
             except FileNotFoundError:
                 # Concurrent evictor unlinked the file between the
                 # exists() check above and this load. Treat as a miss
@@ -4533,6 +4696,23 @@ class PagedSSDCacheManager(CacheManager):
         self,
         block_hash: bytes,
         promote_to_hot_cache: bool = True,
+        _prefetched_raw: _PrefetchResult | None = None,
+    ) -> tuple[list[Any] | None, dict[str, Any] | None]:
+        try:
+            return self._load_block_with_metadata_inner(
+                block_hash,
+                promote_to_hot_cache=promote_to_hot_cache,
+                _prefetched_raw=_prefetched_raw,
+            )
+        finally:
+            if _prefetched_raw is not None and _prefetched_raw.payload is not None:
+                _prefetched_raw.payload.close()
+
+    def _load_block_with_metadata_inner(
+        self,
+        block_hash: bytes,
+        promote_to_hot_cache: bool = True,
+        _prefetched_raw: _PrefetchResult | None = None,
     ) -> tuple[list[Any] | None, dict[str, Any] | None]:
         """
         Load a KV cache block with its metadata from SSD storage.
@@ -4655,7 +4835,9 @@ class PagedSSDCacheManager(CacheManager):
         try:
             # Load directly on the inference thread (Metal-safe).
             # See load_block() for rationale on removing the executor.
-            arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+            arrays, file_metadata = self._load_safetensors_file(
+                file_path, prefetched_raw=_prefetched_raw
+            )
 
             # Defensive version check, mirrors load_block().
             if (
@@ -4910,7 +5092,7 @@ class PagedSSDCacheManager(CacheManager):
             if not file_path.exists():
                 return False
             try:
-                arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+                arrays, file_metadata = self._load_safetensors_file(file_path)
                 if (
                     file_metadata
                     and file_metadata.get("omlx_cache_format_version")
@@ -4924,16 +5106,52 @@ class PagedSSDCacheManager(CacheManager):
                 logger.warning(f"Preload failed for block {block_hash.hex()[:16]}: {e}")
                 return False
 
-        # Serialized, matching load_block's discipline (see the comment at
-        # the top of this file's single-block load path, ~3773-3778): a
-        # ThreadPoolExecutor running mx.load() in worker threads previously
-        # caused deadlocks when it contested Metal GPU resources with the
-        # calling thread's own inference work (MLX #978 #1040 #1106 #1437
-        # #1558). preload_matched_blocks runs inline on that same calling
-        # thread, so it is exposed to exactly that contention.
-        for block_hash, metadata in to_load:
-            if _load_one(block_hash, metadata):
-                loaded_count += 1
+        def _load_one_prefetched(
+            block_hash: bytes,
+            metadata: PagedSSDBlockMetadata,
+            prefetched_raw: _PrefetchResult | None,
+        ) -> bool:
+            file_path = metadata.file_path
+            try:
+                if prefetched_raw is None and not file_path.exists():
+                    return False
+                arrays, file_metadata = self._load_safetensors_file(
+                    file_path, prefetched_raw=prefetched_raw
+                )
+                if (
+                    file_metadata
+                    and file_metadata.get("omlx_cache_format_version")
+                    not in _READABLE_CACHE_FORMAT_VERSIONS
+                ):
+                    return False
+                return self._promote_to_hot_cache(
+                    block_hash, arrays, file_metadata, metadata
+                )
+            except Exception as e:
+                logger.warning(f"Preload failed for block {block_hash.hex()[:16]}: {e}")
+                return False
+            finally:
+                if prefetched_raw is not None and prefetched_raw.payload is not None:
+                    prefetched_raw.payload.close()
+
+        # Serialized when using mx.load(), matching load_block's discipline
+        # (a ThreadPoolExecutor running mx.load() in worker threads previously
+        # contested Metal GPU resources with the calling thread: MLX #978 #1040
+        # #1106 #1437 #1558). When OMLX_SSD_NOCACHE_READ=1, worker threads run
+        # pure-C libc.pread() without touching Metal, and only the calling thread
+        # converts the raw mmap buffer into mx.array objects.
+        if nocache_read_enabled():
+            with self.open_raw_prefetch_window([bh for bh, _ in to_load]) as prefetcher:
+                for block_hash, metadata in to_load:
+                    prefetched = (
+                        prefetcher.pop(block_hash) if prefetcher is not None else None
+                    )
+                    if _load_one_prefetched(block_hash, metadata, prefetched):
+                        loaded_count += 1
+        else:
+            for block_hash, metadata in to_load:
+                if _load_one(block_hash, metadata):
+                    loaded_count += 1
 
         elapsed_ms = (time.perf_counter() - start) * 1000
         self._stats["preload_calls"] += 1

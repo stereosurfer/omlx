@@ -11764,6 +11764,13 @@ class Scheduler:
         # mlx: mx.load() is lazy, so a cold block is read inside the restore's eval.
         if self.block_aware_cache is None or self.paged_ssd_cache_manager is None:
             return False
+        from omlx.cache.safetensors_nocache import nocache_read_enabled
+
+        # F_NOCACHE parallel pread bypasses the OS page cache, so warming
+        # UBC via buffered warm_files() would cause a double SSD read and
+        # pollute 100% of UBC for zero benefit.
+        if nocache_read_enabled():
+            return False
         rid = request.request_id
         if rid in self._prefix_cache_prepared:
             return False
