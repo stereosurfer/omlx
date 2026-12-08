@@ -53,6 +53,7 @@ from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpAttention,
     configure_qsa_kv_runtime,
     get_qsa_kv_runtime,
+    get_qsa_nvfp4_min_ctx,
 )
 
 
@@ -819,3 +820,250 @@ def test_memory_monitor_resident_kv_honors_nvfp4_override():
     )
     assert mon.is_qwen4_gathered_prefill_profile()
     assert mon.estimate_resident_kv_bytes(262144) == int(6080.0 * 262144)
+
+
+def _make_tiny_qsa_attention():
+    cfg = TextConfig(
+        model_type="qwen4_moe",
+        hidden_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        linear_conv_kernel_dim=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=256,
+        moe_intermediate_size=256,
+        rms_norm_eps=1e-6,
+        vocab_size=1024,
+        num_key_value_heads=2,
+        max_position_embeddings=262144,
+        head_dim=256,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        indexer_budget=2048,
+        layer_types=["linear_attention", "full_attention"],
+        ple_layer_ids=[],
+    )
+    attn = Qwen4ExpAttention(cfg)
+    mx.eval(attn.parameters())
+    return attn
+
+
+def test_nvfp4_short_context_bf16_residency_threshold_and_promotion(monkeypatch):
+    mx.random.seed(901)
+    assert get_qsa_nvfp4_min_ctx() == 2048
+    monkeypatch.setenv("OMLX_QSA_NVFP4_MIN_CTX", "0")
+    assert get_qsa_nvfp4_min_ctx() == 0
+    assert QSANVFP4KVCache()._bf16_resident is False
+    monkeypatch.delenv("OMLX_QSA_NVFP4_MIN_CTX")
+    assert get_qsa_nvfp4_min_ctx() == 2048
+
+    try:
+        configure_qsa_kv_runtime(kv_dtype="nvfp4", indexer_kv_dtype="fp8", nvfp4_min_ctx=128)
+        assert get_qsa_nvfp4_min_ctx() == 128
+    finally:
+        configure_qsa_kv_runtime(nvfp4_min_ctx=None)
+    assert get_qsa_nvfp4_min_ctx() == 2048
+
+    attn = _make_tiny_qsa_attention()
+    bf16_cache = QSAKVCache()
+    nvfp4_cache = QSANVFP4KVCache()
+    assert nvfp4_cache._bf16_resident is True
+
+    # Below 2048: prefill + decode + target_verify + trim are bit-identical to QSAKVCache.
+    x_prefill = mx.random.normal((1, 64, 512), dtype=mx.bfloat16) * 0.1
+    x_dec = mx.random.normal((1, 1, 512), dtype=mx.bfloat16) * 0.1
+    x_ver = mx.random.normal((1, 4, 512), dtype=mx.bfloat16) * 0.1
+    out_bf16 = attn(x_prefill, mask="causal", cache=bf16_cache)
+    out_nv = attn(x_prefill, mask="causal", cache=nvfp4_cache)
+    mx.eval(out_bf16, out_nv)
+    assert nvfp4_cache._bf16_resident is True
+    assert isinstance(nvfp4_cache.keys, mx.array)
+    assert nvfp4_cache.compressed_index_keys is None
+    assert float(mx.max(mx.abs(out_bf16.astype(mx.float32) - out_nv.astype(mx.float32)))) == 0.0
+
+    dec_bf16 = attn(x_dec, mask=None, cache=bf16_cache)
+    dec_nv = attn(x_dec, mask=None, cache=nvfp4_cache)
+    mx.eval(dec_bf16, dec_nv)
+    assert nvfp4_cache._bf16_resident is True
+    assert float(mx.max(mx.abs(dec_bf16.astype(mx.float32) - dec_nv.astype(mx.float32)))) == 0.0
+
+    ver_bf16 = attn(x_ver, mask="causal", cache=bf16_cache, target_verify=True)
+    ver_nv = attn(x_ver, mask="causal", cache=nvfp4_cache, target_verify=True)
+    mx.eval(ver_bf16, ver_nv)
+    assert nvfp4_cache._bf16_resident is True
+    assert float(mx.max(mx.abs(ver_bf16.astype(mx.float32) - ver_nv.astype(mx.float32)))) == 0.0
+
+    # Rollback below threshold preserves BF16 residency and alignment.
+    nvfp4_cache.trim(3)
+    bf16_cache.trim(3)
+    assert nvfp4_cache.offset == 66
+    assert nvfp4_cache._bf16_resident is True
+    assert nvfp4_cache.indexer_aligned_with(66)
+
+    # Advance near threshold (2046), still BF16-resident.
+    x_mid = mx.random.normal((1, 2046 - 66, 512), dtype=mx.bfloat16) * 0.1
+    mx.eval(attn(x_mid, mask="causal", cache=nvfp4_cache))
+    assert nvfp4_cache.offset == 2046
+    assert nvfp4_cache._bf16_resident is True
+
+    # Cross threshold (2046 + 4 = 2050 >= 2048) via DFlash2-style verify, then rollback 3 -> 2047.
+    x_cross = mx.random.normal((1, 4, 512), dtype=mx.bfloat16) * 0.1
+    out_cross = attn(x_cross, mask="causal", cache=nvfp4_cache, target_verify=True)
+    mx.eval(out_cross)
+    assert bool(mx.all(mx.isfinite(out_cross)).item())
+    assert nvfp4_cache._bf16_resident is False
+    assert isinstance(nvfp4_cache.keys, tuple) and len(nvfp4_cache.keys) == 2
+    assert nvfp4_cache.compressed_index_keys is not None
+    assert nvfp4_cache.compressed_index_keys.dtype == mx.uint8
+    assert nvfp4_cache.indexer_aligned_with(2050)
+
+    nvfp4_cache.trim(3)
+    assert nvfp4_cache.offset == 2047
+    # One-way promotion latch prevents ping-pong back to BF16 after rollback.
+    assert nvfp4_cache._bf16_resident is False
+    assert nvfp4_cache.indexer_aligned_with(2047)
+
+    # Next verify across QSA sparse crossover (2047 -> 2055 -> 2052) runs cleanly.
+    x_sparse = mx.random.normal((1, 8, 512), dtype=mx.bfloat16) * 0.1
+    out_sparse = attn(x_sparse, mask="causal", cache=nvfp4_cache, target_verify=True)
+    mx.eval(out_sparse)
+    assert bool(mx.all(mx.isfinite(out_sparse)).item())
+    assert nvfp4_cache.offset == 2055
+    assert nvfp4_cache.indexer_aligned_with(2055)
+
+
+def test_nvfp4_short_context_batch_mixed_merge_extend_extract_and_rollback():
+    mx.random.seed(902)
+    attn = _make_tiny_qsa_attention()
+
+    # Two short BF16-resident caches (< 2048) merge into a BF16-resident batch cache.
+    c0 = QSANVFP4KVCache()
+    c1 = QSANVFP4KVCache()
+    mx.eval(attn(mx.random.normal((1, 64, 512), dtype=mx.bfloat16) * 0.1, mask="causal", cache=c0))
+    mx.eval(attn(mx.random.normal((1, 128, 512), dtype=mx.bfloat16) * 0.1, mask="causal", cache=c1))
+    assert c0._bf16_resident and c1._bf16_resident
+
+    batch_bf16 = BatchQSANVFP4KVCache.merge([c0, c1])
+    assert isinstance(batch_bf16, BatchQSANVFP4KVCache)
+    assert batch_bf16._bf16_resident is True
+    assert isinstance(batch_bf16.kv_cache.keys, mx.array)
+
+    out_dec = attn(
+        mx.random.normal((2, 1, 512), dtype=mx.bfloat16) * 0.1,
+        mask="left_padded_decode",
+        cache=batch_bf16,
+    )
+    mx.eval(out_dec)
+    assert bool(mx.all(mx.isfinite(out_dec)).item())
+    assert batch_bf16._bf16_resident is True
+
+    # Ragged rollback on BF16-resident BatchQSANVFP4KVCache.
+    batch_bf16.prepare(lengths=[129, 65], right_padding=[1, 2])
+    batch_bf16.finalize()
+    assert batch_bf16.indexer_aligned_with(batch_bf16._idx, batch=2)
+    ext_short = batch_bf16.extract(0)
+    assert isinstance(ext_short, QSANVFP4KVCache) and ext_short._bf16_resident is True
+
+    # Mixed merge: BF16-resident short cache + NVFP4-promoted long cache.
+    c_long = QSANVFP4KVCache()
+    mx.eval(attn(mx.random.normal((1, 2200, 512), dtype=mx.bfloat16) * 0.1, mask="causal", cache=c_long))
+    assert c_long._bf16_resident is False
+
+    mixed = BatchQSANVFP4KVCache.merge([ext_short, c_long])
+    assert isinstance(mixed, BatchQSANVFP4KVCache)
+    assert mixed._bf16_resident is False
+    assert isinstance(mixed.kv_cache.keys, tuple)
+    out_mixed = attn(
+        mx.random.normal((2, 1, 512), dtype=mx.bfloat16) * 0.1,
+        mask="left_padded_decode",
+        cache=mixed,
+    )
+    mx.eval(out_mixed)
+    assert bool(mx.all(mx.isfinite(out_mixed)).item())
+
+    # Batch extend of BF16-resident batch with promoted singleton batch promotes cleanly.
+    c_short2 = QSANVFP4KVCache()
+    mx.eval(attn(mx.random.normal((1, 48, 512), dtype=mx.bfloat16) * 0.1, mask="causal", cache=c_short2))
+    b_left = c_short2.to_batch([0])
+    assert b_left._bf16_resident is True
+    b_left.extend(c_long.to_batch([0]))
+    assert b_left._bf16_resident is False
+    assert b_left.indexer_aligned_with(b_left._idx, batch=2)
+
+    # Batch promotion upon crossing threshold via attention step.
+    c_a = QSANVFP4KVCache()
+    c_b = QSANVFP4KVCache()
+    mx.eval(attn(mx.random.normal((1, 2040, 512), dtype=mx.bfloat16) * 0.1, mask="causal", cache=c_a))
+    mx.eval(attn(mx.random.normal((1, 2044, 512), dtype=mx.bfloat16) * 0.1, mask="causal", cache=c_b))
+    b_cross = BatchQSANVFP4KVCache.merge([c_a, c_b])
+    assert b_cross._bf16_resident is True
+    out_bcross = attn(
+        mx.random.normal((2, 8, 512), dtype=mx.bfloat16) * 0.1,
+        mask=b_cross.make_mask(8),
+        cache=b_cross,
+        target_verify=True,
+    )
+    mx.eval(out_bcross)
+    assert bool(mx.all(mx.isfinite(out_bcross)).item())
+    assert b_cross._bf16_resident is False
+    assert b_cross.indexer_aligned_with(b_cross._idx, batch=2)
+
+
+def test_nvfp4_short_context_ssd_handler_export_roundtrip():
+    mx.random.seed(903)
+    attn = _make_tiny_qsa_attention()
+    cache = QSANVFP4KVCache()
+    mx.eval(attn(mx.random.normal((1, 515, 512), dtype=mx.bfloat16) * 0.1, mask="causal", cache=cache))
+    assert cache._bf16_resident is True
+
+    # SSD handler exports valid 5-tensor NVFP4 blocks without mutating live BF16 residency.
+    handler = CacheTypeRegistry.get_handler_by_class_name("QSANVFP4KVCache")
+    extracted = handler.extract_state(cache)
+    assert cache._bf16_resident is True
+    assert len(extracted["states"]) == 5
+    assert handler.get_seq_len(extracted) == 512
+    blk0 = handler.slice_state(extracted, 0, 256)
+    assert sum(t.nbytes for t in blk0["states"]) == 256 * 608
+
+    restored = handler.reconstruct_cache(extracted)
+    assert isinstance(restored, QSANVFP4KVCache)
+    assert restored._bf16_resident is False
+    assert restored.offset == 512
+    assert restored.indexer_aligned_with(512)
+    out_cont = attn(
+        mx.random.normal((1, 1600, 512), dtype=mx.bfloat16) * 0.1,
+        mask="causal",
+        cache=restored,
+    )
+    mx.eval(out_cont)
+    assert bool(mx.all(mx.isfinite(out_cont)).item())
+    assert restored.offset == 2112
+    assert restored.compressed_index_keys.shape == (1, 528, 128)
+
+    # Batch NVFP4 handler roundtrip from BF16-resident batch cache.
+    b_cache = cache.to_batch([0])
+    assert b_cache._bf16_resident is True
+    bh = CacheTypeRegistry.get_handler_by_class_name("BatchQSANVFP4KVCache")
+    b_restored = bh.reconstruct_cache(bh.extract_state(b_cache))
+    assert isinstance(b_restored, BatchQSANVFP4KVCache)
+    assert b_restored._bf16_resident is False
+    assert b_restored.size() == 515
+
+    # QSANVFP4BF16KVCache short-context + SSD roundtrip + threshold promotion.
+    bf16_idx_cache = QSANVFP4BF16KVCache()
+    mx.eval(attn(mx.random.normal((1, 512, 512), dtype=mx.bfloat16) * 0.1, mask="causal", cache=bf16_idx_cache))
+    assert bf16_idx_cache._bf16_resident is True
+    h6 = CacheTypeRegistry.get_handler_by_class_name("QSANVFP4BF16KVCache")
+    ex6 = h6.extract_state(bf16_idx_cache)
+    assert len(ex6["states"]) == 6 and bf16_idx_cache._bf16_resident is True
+    rc6 = h6.reconstruct_cache(ex6)
+    assert isinstance(rc6, QSANVFP4BF16KVCache) and rc6._bf16_resident is False and rc6.offset == 512
+    mx.eval(attn(mx.random.normal((1, 1600, 512), dtype=mx.bfloat16) * 0.1, mask="causal", cache=bf16_idx_cache))
+    assert bf16_idx_cache._bf16_resident is False and isinstance(bf16_idx_cache.keys, tuple)
