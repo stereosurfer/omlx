@@ -59,8 +59,8 @@ def nocache_header_scan_enabled() -> bool:
 
 
 def nocache_read_enabled() -> bool:
-    """Return True when opt-in parallel F_NOCACHE pread loading is enabled."""
-    return _parse_bool_env("OMLX_SSD_NOCACHE_READ", False)
+    """Return True when parallel F_NOCACHE pread loading is enabled."""
+    return _parse_bool_env("OMLX_SSD_NOCACHE_READ", IS_DARWIN)
 
 
 def nocache_read_workers() -> int:

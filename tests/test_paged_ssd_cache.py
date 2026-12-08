@@ -2170,8 +2170,10 @@ class TestAsyncWriteAndTimeoutLoad:
         # Remove from hot cache buffer so load goes to disk
         ssd_cache._hot_cache_remove(block_hash)
 
-        # Mock mx.load to simulate a corrupted file
-        with patch("mlx.core.load", side_effect=OSError("corrupted file")):
+        # Mock active loader to simulate a corrupted file
+        with patch.object(
+            ssd_cache, "_load_safetensors_file", side_effect=OSError("corrupted file")
+        ):
             loaded = ssd_cache.load_block(block_hash)
             assert loaded is None  # Should return None, not raise
 
@@ -3044,7 +3046,9 @@ class TestPreloadMatchedBlocks:
 
         manager2.close()
 
-    def test_preload_mx_load_runs_serially_on_caller_thread(self, tmp_path, mx):
+    def test_preload_mx_load_runs_serially_on_caller_thread(
+        self, tmp_path, mx, monkeypatch
+    ):
         """Preload must not run mx.load() in worker threads -- a prior
         ThreadPoolExecutor-based version caused deadlocks contesting Metal
         GPU resources with the calling (inference) thread, the same failure
@@ -3052,6 +3056,8 @@ class TestPreloadMatchedBlocks:
         mx.load() call during preload must happen on the calling thread,
         one at a time."""
         import threading
+
+        monkeypatch.setenv("OMLX_SSD_NOCACHE_READ", "0")
 
         from omlx.cache import paged_ssd_cache as ssd_mod
 
