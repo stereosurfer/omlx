@@ -250,6 +250,7 @@ from .exceptions import (
 from .model_settings import (
     ModelSettings,
     forced_ct_keys,
+    is_qwen4_exp_model_type,
     merge_chat_template_request_kwargs,
     specprefill_draft,
 )
