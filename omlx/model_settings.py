@@ -184,15 +184,40 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
 
 def validate_kv_compression_settings(scheme: str, bits: float) -> None:
     """Validate the persisted KV cache format and bit depth."""
-    affine_bits = {"affine4": 4, "affine8": 8}
+    affine_bits = {"affine4": 4, "affine8": 8, "nvfp4": 4}
     if scheme not in ("turboquant", *affine_bits):
         raise ValueError(
-            "turboquant_kv_scheme must be 'turboquant', 'affine4', or 'affine8'"
+            "turboquant_kv_scheme must be 'turboquant', 'affine4', 'affine8', or 'nvfp4'"
         )
     if scheme in affine_bits and bits != affine_bits[scheme]:
         raise ValueError(f"{scheme} requires turboquant_kv_bits={affine_bits[scheme]}")
     if bits not in (2, 2.5, 3, 3.5, 4, 6, 8):
         raise ValueError("turboquant_kv_bits must be one of 2, 2.5, 3, 3.5, 4, 6, 8")
+
+
+def resolve_qwen4_qsa_kv_settings(
+    settings: Any, model_type: str | None = None
+) -> tuple[int | None, str | None, str]:
+    """Resolve effective ``(qsa_kv_bits, qsa_kv_dtype, qsa_indexer_kv_dtype)``.
+
+    Explicit ``qwen4_qsa_kv_dtype`` / ``qwen4_qsa_kv_bits`` take precedence;
+    when unset, ``turboquant_kv_enabled=True`` + ``turboquant_kv_scheme='nvfp4'``
+    maps cleanly onto QAT NVFP4 + auto FP8 indexer for Qwen4-Exp models.
+    """
+    if settings is None:
+        return None, None, "auto"
+    bits = _setting(settings, "qwen4_qsa_kv_bits")
+    kv_dtype = _setting(settings, "qwen4_qsa_kv_dtype")
+    idx_dtype = _setting(settings, "qwen4_qsa_indexer_kv_dtype") or "auto"
+    if (
+        bits is None
+        and kv_dtype is None
+        and bool(_setting(settings, "turboquant_kv_enabled"))
+        and _setting(settings, "turboquant_kv_scheme") == "nvfp4"
+        and (model_type is None or is_qwen4_exp_model_type(model_type))
+    ):
+        return None, "nvfp4", idx_dtype
+    return bits, kv_dtype, idx_dtype
 
 
 def vlm_mtp_processor_conflicts(data: dict) -> list:
@@ -512,6 +537,19 @@ class ModelSettings:
     # through mmap. The runtime may force this on when resident loading cannot
     # fit under the configured model-memory ceiling but mmap loading can.
     qwen4_ple_ssd_offload: bool = False
+    # Qwen4-Exp only: quantize QSA K/V caches to affine 8-bit (group_size=64)
+    # while keeping raw indexer keys in BF16. Legacy alias for
+    # ``qwen4_qsa_kv_dtype="int8"``. None = default BF16 QSAKVCache.
+    qwen4_qsa_kv_bits: int | None = None
+    # Qwen4-Exp only: explicit QSA KV cache format.
+    # None = BF16, "int8" = affine INT8 (group_size=64), "nvfp4" = QAT NVFP4
+    # (group_size=16, E2M1 + E4M3FN scales; native QAT on Qwen4-35B-A3B,
+    # emits a degradation warning on Qwen3.8-Flash-Next / qwen4_exp).
+    qwen4_qsa_kv_dtype: str | None = None
+    # Qwen4-Exp only: QSA indexer cache representation.
+    # "auto" = "fp8" when qwen4_qsa_kv_dtype == "nvfp4" else "bf16";
+    # "bf16" = raw BF16 indexer history; "fp8" = compact FP8 E4M3FN block bank.
+    qwen4_qsa_indexer_kv_dtype: str = "auto"
     deepseek_v41_engram_ssd_offload: bool = False
     hy4_engram_ssd_offload: bool = False
     # DeepSeek V4.1 CED: during prefill the decoder half only forwards the
@@ -545,7 +583,7 @@ class ModelSettings:
 
     # KV cache compression
     turboquant_kv_enabled: bool = False
-    turboquant_kv_scheme: str = "turboquant"
+    turboquant_kv_scheme: str = "turboquant"  # "turboquant", "affine4", "affine8", or "nvfp4"
     turboquant_kv_bits: float = 4  # 2, 2.5, 3, 3.5, 4, 6, 8
     turboquant_skip_last: bool = (
         True  # Skip last KVCache layer (prevents corruption on sensitive models)
@@ -693,6 +731,36 @@ class ModelSettings:
     def __post_init__(self) -> None:
         # Profiles retain raw JSON types; engine signatures use repr().
         self.turboquant_kv_bits = normalize_turboquant_kv_bits(self.turboquant_kv_bits)
+        if self.qwen4_qsa_kv_bits is not None and (
+            isinstance(self.qwen4_qsa_kv_bits, bool) or self.qwen4_qsa_kv_bits != 8
+        ):
+            raise ValueError(
+                "qwen4_qsa_kv_bits must be None or 8, "
+                f"got {self.qwen4_qsa_kv_bits!r}"
+            )
+        if self.qwen4_qsa_kv_dtype is not None:
+            normalized_dtype = str(self.qwen4_qsa_kv_dtype).strip().lower()
+            if normalized_dtype in ("", "none", "bf16"):
+                self.qwen4_qsa_kv_dtype = None
+            elif normalized_dtype in ("int8", "nvfp4"):
+                self.qwen4_qsa_kv_dtype = normalized_dtype
+            else:
+                raise ValueError(
+                    "qwen4_qsa_kv_dtype must be None, 'int8', or 'nvfp4', "
+                    f"got {self.qwen4_qsa_kv_dtype!r}"
+                )
+        if self.qwen4_qsa_kv_dtype == "nvfp4" and self.qwen4_qsa_kv_bits == 8:
+            raise ValueError(
+                "Conflicting Qwen4 QSA KV settings: qwen4_qsa_kv_dtype='nvfp4' "
+                "cannot be combined with qwen4_qsa_kv_bits=8"
+            )
+        normalized_idx = str(self.qwen4_qsa_indexer_kv_dtype or "auto").strip().lower()
+        if normalized_idx not in ("auto", "bf16", "fp8"):
+            raise ValueError(
+                "qwen4_qsa_indexer_kv_dtype must be 'auto', 'bf16', or 'fp8', "
+                f"got {self.qwen4_qsa_indexer_kv_dtype!r}"
+            )
+        self.qwen4_qsa_indexer_kv_dtype = normalized_idx
         # The ddtree verify mode was removed; stored settings run as adaptive.
         if self.dflash_verify_mode == "ddtree":
             self.dflash_verify_mode = "adaptive"

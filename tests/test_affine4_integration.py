@@ -496,7 +496,8 @@ def test_qwen4_qsa_uniform_quantization_converts_and_updates_signature(
     if populated:
         handler = CacheTypeRegistry.get_handler_for_object(caches[1])
         restored = handler.deserialize_state(handler.serialize_state(caches[1]))
-        assert type(restored) is QSAKVCache and restored.offset == 7
+        assert type(restored) is QSAQuantizedKVCache
+        assert restored.bits == int(bits) and restored.offset == 7
 
         other = QSAQuantizedKVCache(group_size=64, bits=int(bits))
         _fill(other, 4)
@@ -508,7 +509,7 @@ def test_qwen4_qsa_uniform_quantization_converts_and_updates_signature(
         assert type(extracted) is QSAQuantizedKVCache
         assert extracted.offset == 4 and extracted.index_keys.shape == (1, 4, 16)
         b_ser = CacheTypeRegistry.get_handler_for_object(merged).serialize_state(merged)
-        assert b_ser[0].shape == (2, 2, 7, 64)
+        assert b_ser[0].shape == (2, 2, 7, 64 // (32 // int(bits)))
         assert _canonicalize_layer_cache_types(["BatchQSAQuantizedKVCache"]) == [
             "QSAQuantizedKVCache"
         ]

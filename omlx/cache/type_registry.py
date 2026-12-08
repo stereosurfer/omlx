@@ -19,9 +19,17 @@ from .type_handlers import (
     KVCacheHandler,
     MiniMaxM3BatchKVCacheHandler,
     MiniMaxM3KVCacheHandler,
+    Qwen4BatchQSAFP8IndexKVCacheHandler,
+    Qwen4BatchQSAInt8FP8KVCacheHandler,
     Qwen4BatchQSAKVCacheHandler,
+    Qwen4BatchQSANVFP4BF16KVCacheHandler,
+    Qwen4BatchQSANVFP4KVCacheHandler,
     Qwen4BatchQSAQuantizedKVCacheHandler,
+    Qwen4QSAFP8IndexKVCacheHandler,
+    Qwen4QSAInt8FP8KVCacheHandler,
     Qwen4QSAKVCacheHandler,
+    Qwen4QSANVFP4BF16KVCacheHandler,
+    Qwen4QSANVFP4KVCacheHandler,
     Qwen4QSAQuantizedKVCacheHandler,
     RotatingKVCacheHandler,
     SizedArraysCache,
@@ -85,8 +93,16 @@ class CacheTypeRegistry:
         "MiniMaxM3BatchKVCache": CacheType.MINIMAX_M3_BATCH_KVCACHE,
         "QSAKVCache": CacheType.QWEN4_QSA_KVCACHE,
         "QSAQuantizedKVCache": CacheType.QWEN4_QSA_QUANTIZED_KVCACHE,
+        "QSANVFP4KVCache": CacheType.QWEN4_QSA_NVFP4_KVCACHE,
+        "QSANVFP4BF16KVCache": CacheType.QWEN4_QSA_NVFP4_BF16_KVCACHE,
+        "QSAInt8FP8KVCache": CacheType.QWEN4_QSA_INT8_FP8_KVCACHE,
+        "QSAFP8IndexKVCache": CacheType.QWEN4_QSA_FP8_INDEX_KVCACHE,
         "BatchQSAKVCache": CacheType.QWEN4_BATCH_QSA_KVCACHE,
         "BatchQSAQuantizedKVCache": CacheType.QWEN4_BATCH_QSA_QUANTIZED_KVCACHE,
+        "BatchQSANVFP4KVCache": CacheType.QWEN4_BATCH_QSA_NVFP4_KVCACHE,
+        "BatchQSANVFP4BF16KVCache": CacheType.QWEN4_BATCH_QSA_NVFP4_BF16_KVCACHE,
+        "BatchQSAInt8FP8KVCache": CacheType.QWEN4_BATCH_QSA_INT8_FP8_KVCACHE,
+        "BatchQSAFP8IndexKVCache": CacheType.QWEN4_BATCH_QSA_FP8_INDEX_KVCACHE,
     }
 
     # Default handler instance
@@ -280,8 +296,16 @@ def _initialize_default_handlers() -> None:
     CacheTypeRegistry.register(MiniMaxM3BatchKVCacheHandler())
     CacheTypeRegistry.register(Qwen4QSAKVCacheHandler())
     CacheTypeRegistry.register(Qwen4QSAQuantizedKVCacheHandler())
+    CacheTypeRegistry.register(Qwen4QSANVFP4KVCacheHandler())
+    CacheTypeRegistry.register(Qwen4QSANVFP4BF16KVCacheHandler())
+    CacheTypeRegistry.register(Qwen4QSAInt8FP8KVCacheHandler())
+    CacheTypeRegistry.register(Qwen4QSAFP8IndexKVCacheHandler())
     CacheTypeRegistry.register(Qwen4BatchQSAKVCacheHandler())
     CacheTypeRegistry.register(Qwen4BatchQSAQuantizedKVCacheHandler())
+    CacheTypeRegistry.register(Qwen4BatchQSANVFP4KVCacheHandler())
+    CacheTypeRegistry.register(Qwen4BatchQSANVFP4BF16KVCacheHandler())
+    CacheTypeRegistry.register(Qwen4BatchQSAInt8FP8KVCacheHandler())
+    CacheTypeRegistry.register(Qwen4BatchQSAFP8IndexKVCacheHandler())
 
 
 # Initialize handlers when module is imported

@@ -1023,6 +1023,11 @@ def maybe_apply_pre_load_patches(
             )
             set_mtp_active(False)
             mtp_active = False
+        from ..model_settings import resolve_qwen4_qsa_kv_settings
+
+        qsa_kv_bits, qsa_kv_dtype, qsa_indexer_kv_dtype = resolve_qwen4_qsa_kv_settings(
+            model_settings, model_type
+        )
         configure_qwen4_exp_runtime(
             model_name,
             mode=(
@@ -1042,6 +1047,10 @@ def maybe_apply_pre_load_patches(
                 if model_settings is not None
                 else None
             ),
+            qsa_kv_bits=qsa_kv_bits,
+            qsa_kv_dtype=qsa_kv_dtype,
+            qsa_indexer_kv_dtype=qsa_indexer_kv_dtype,
+            model_type=model_type,
         )
 
     if for_vlm and model_type == "glm5_next":

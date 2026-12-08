@@ -237,16 +237,28 @@ def configure_qwen4_exp_runtime(
     mtp_enabled: bool = False,
     loop_cd_omega: float | None = None,
     loop_cd_ref: str | None = None,
+    qsa_kv_bits: int | None = None,
+    qsa_kv_dtype: str | None = None,
+    qsa_indexer_kv_dtype: str = "auto",
+    model_type: str | None = None,
 ) -> str:
-    """Select PLE storage and optional Lightning MTP before construction."""
+    """Select PLE storage, QSA KV format/indexer dtype, loop sidecar, and Lightning MTP."""
     apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import (
         configure_loop_runtime,
         configure_mtp_runtime,
         configure_ple_runtime,
+        configure_qsa_kv_runtime,
+        get_qsa_kv_runtime,
     )
 
     resolved = configure_ple_runtime(model_path, mode=mode)
+    configure_qsa_kv_runtime(
+        qsa_kv_bits,
+        kv_dtype=qsa_kv_dtype,
+        indexer_kv_dtype=qsa_indexer_kv_dtype,
+    )
+    resolved_kv_dtype, resolved_idx_dtype = get_qsa_kv_runtime()
     mtp_runtime = configure_mtp_runtime(model_path, enabled=mtp_enabled)
     loop_dir = configure_loop_runtime(
         model_path, loop_cd_omega=loop_cd_omega, loop_cd_ref=loop_cd_ref
@@ -258,6 +270,33 @@ def configure_qwen4_exp_runtime(
             model_path,
         )
     logger.info("Qwen4-Exp PLE mode for %s: %s", model_path, resolved)
+    if resolved_kv_dtype == "nvfp4":
+        logger.info(
+            "Qwen4-Exp QSA KV quantization enabled for %s: QAT NVFP4 (group_size=16, "
+            "indexer_kv_dtype=%s)",
+            model_path,
+            resolved_idx_dtype,
+        )
+        if str(model_type or "").strip().lower() == "qwen4_exp":
+            logger.warning(
+                "Qwen3.8-Flash-Next (model_type=qwen4_exp) at %s is configured with "
+                "qwen4_qsa_kv_dtype='nvfp4'; vLLM's Flash-Next recipe specifies FP8 KV "
+                "cache without NVFP4 KV QAT, so 4-bit KV quantization may degrade "
+                "generation quality on this checkpoint.",
+                model_path,
+            )
+    elif resolved_kv_dtype == "int8":
+        logger.info(
+            "Qwen4-Exp QSA KV quantization enabled for %s: affine 8-bit "
+            "(group_size=64, indexer_kv_dtype=%s)",
+            model_path,
+            resolved_idx_dtype,
+        )
+    elif resolved_idx_dtype == "fp8":
+        logger.info(
+            "Qwen4-Exp QSA compact FP8 indexer enabled for %s (BF16 KV)",
+            model_path,
+        )
     if mtp_enabled and not mtp_runtime.enabled:
         logger.warning(
             "Qwen4-Exp Lightning MTP was requested for %s, but no embedded "

@@ -205,7 +205,20 @@ class ConcatenateKVCache(_BaseCache):
         return self.keys.nbytes + self.values.nbytes
 
 
-def _dequantize_uniform(keys_tuple, values_tuple, length, group_size, bits):
+def _quantize_kv_tensor(x, *, group_size: int, bits: int, mode: str = "affine"):
+    """Quantize a K or V tensor according to ``mode`` (``affine`` or ``nvfp4``)."""
+    if mode == "nvfp4":
+        if group_size == 16 and bits == 4:
+            from .qsa_nax import quantize_nvfp4_qat
+
+            return quantize_nvfp4_qat(x)
+        return mx.quantize(x, group_size=group_size, bits=bits, mode="nvfp4")
+    return mx.quantize(x, group_size=group_size, bits=bits)
+
+
+def _dequantize_uniform(
+    keys_tuple, values_tuple, length, group_size, bits, mode: str = "affine"
+):
     """Dequantize uniform-quantized K/V tuples to raw float arrays.
 
     Shared by QuantizedKVCache and BatchQuantizedKVCache for APC storage.
@@ -213,6 +226,22 @@ def _dequantize_uniform(keys_tuple, values_tuple, length, group_size, bits):
     """
     if keys_tuple is None or values_tuple is None or length == 0:
         return None, None
+    if mode == "nvfp4" or len(keys_tuple) == 2:
+        keys = mx.dequantize(
+            mx.contiguous(keys_tuple[0][..., :length, :]),
+            mx.contiguous(keys_tuple[1][..., :length, :]),
+            group_size=group_size,
+            bits=bits,
+            mode="nvfp4",
+        )
+        values = mx.dequantize(
+            mx.contiguous(values_tuple[0][..., :length, :]),
+            mx.contiguous(values_tuple[1][..., :length, :]),
+            group_size=group_size,
+            bits=bits,
+            mode="nvfp4",
+        )
+        return keys, values
     keys = mx.dequantize(
         mx.contiguous(keys_tuple[0][..., :length, :]),
         mx.contiguous(keys_tuple[1][..., :length, :]),
@@ -234,12 +263,13 @@ class QuantizedKVCache(_BaseCache):
     step = 256
     geometric_growth = False
 
-    def __init__(self, group_size: int = 64, bits: int = 8):
+    def __init__(self, group_size: int = 64, bits: int = 8, mode: str = "affine"):
         self.keys = None
         self.values = None
         self.offset = 0
         self.group_size = group_size
         self.bits = bits
+        self.mode = mode
         self._geometric_capacity_managed = True
 
     def update_and_fetch(self, keys, values):
@@ -261,6 +291,11 @@ class QuantizedKVCache(_BaseCache):
                 shape = (B, n_kv_heads, new_steps)
 
             def init_quant(dim):
+                if self.mode == "nvfp4":
+                    return (
+                        mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
+                        mx.zeros((*shape, dim // self.group_size), dtype=mx.uint8),
+                    )
                 return (
                     mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
                     mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
@@ -291,8 +326,12 @@ class QuantizedKVCache(_BaseCache):
 
         self.offset += num_steps
 
-        keys = mx.quantize(keys, group_size=self.group_size, bits=self.bits)
-        values = mx.quantize(values, group_size=self.group_size, bits=self.bits)
+        keys = _quantize_kv_tensor(
+            keys, group_size=self.group_size, bits=self.bits, mode=self.mode
+        )
+        values = _quantize_kv_tensor(
+            values, group_size=self.group_size, bits=self.bits, mode=self.mode
+        )
         for i in range(len(self.keys)):
             self.keys[i][..., prev : self.offset, :] = keys[i]
             self.values[i][..., prev : self.offset, :] = values[i]
@@ -315,11 +354,18 @@ class QuantizedKVCache(_BaseCache):
 
     @property
     def meta_state(self):
+        if getattr(self, "mode", "affine") != "affine":
+            return tuple(map(str, (self.offset, self.group_size, self.bits, self.mode)))
         return tuple(map(str, (self.offset, self.group_size, self.bits)))
 
     @meta_state.setter
     def meta_state(self, v):
-        self.offset, self.group_size, self.bits = map(int, v)
+        if len(v) >= 4:
+            self.offset, self.group_size, self.bits = map(int, v[:3])
+            self.mode = str(v[3])
+        else:
+            self.offset, self.group_size, self.bits = map(int, v)
+            self.mode = "affine"
 
     def is_trimmable(self):
         return True
@@ -337,7 +383,12 @@ class QuantizedKVCache(_BaseCache):
         if self.keys is None or self.offset == 0:
             return None, None
         return _dequantize_uniform(
-            self.keys, self.values, self.offset, self.group_size, self.bits
+            self.keys,
+            self.values,
+            self.offset,
+            self.group_size,
+            self.bits,
+            mode=getattr(self, "mode", "affine"),
         )
 
     def make_mask(self, *args, **kwargs):
@@ -345,6 +396,9 @@ class QuantizedKVCache(_BaseCache):
 
     def empty(self):
         return self.keys is None
+
+    def size(self):
+        return self.offset
 
     @property
     def nbytes(self):
@@ -1808,6 +1862,29 @@ class BufferedRotatingKVCache(RotatingKVCache):
         self.buffer_size = vals[5] if len(vals) > 5 else 64
 
 
+def _batch_quantized_capacity(needed: int, step: int) -> int:
+    try:
+        from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
+
+        return int(_ladder_capacity(needed, step))
+    except Exception:
+        return ((needed + step - 1) // step) * step
+
+
+def _roll_quantized_prefix(x: mx.array, shifts: mx.array, length: int, max_shift: int) -> mx.array:
+    try:
+        from omlx.patches.kv_roll import _roll_logical_prefix
+
+        return _roll_logical_prefix(x, shifts, length, axis=2, max_shift=max_shift)
+    except Exception:
+        if x.shape[2] == length:
+            return dynamic_roll(x, shifts, axis=2)
+        rolled = dynamic_roll(x[:, :, :length, :], shifts, axis=2)
+        out = mx.array(x)
+        out[:, :, :length, :] = rolled
+        return out
+
+
 class BatchQuantizedKVCache(_BaseCache):
     """Batch-aware quantized KV cache for continuous batching.
 
@@ -1824,14 +1901,16 @@ class BatchQuantizedKVCache(_BaseCache):
         left_padding: List[int],
         group_size: int = 64,
         bits: int = 8,
+        mode: str = "affine",
     ):
-        self.keys = None  # tuple (packed, scales, biases) or None
+        self.keys = None  # tuple (packed, scales[, biases]) or None
         self.values = None
         self.left_padding = mx.array(left_padding)
         self.offset = mx.array([-lp for lp in left_padding])
         self._idx = 0
         self.group_size = group_size
         self.bits = bits
+        self.mode = mode
         # Set by prepare() for multi-row right-pad prefill; cleared in finalize().
         self._right_padding = None
 
@@ -1854,13 +1933,16 @@ class BatchQuantizedKVCache(_BaseCache):
         if self._right_padding is None:
             return
         padding = self._right_padding
-        if self.keys is not None:
-            # Seq axis is 2 for packed/scales/biases (B, H, S, …) — same as BatchKVCache.
+        if self.keys is not None and self._idx > 0:
+            max_shift = max(int(v) for v in padding.tolist())
+            shifts = padding[:, None]
             self.keys = tuple(
-                dynamic_roll(k, padding[:, None], axis=2) for k in self.keys
+                _roll_quantized_prefix(k, shifts, self._idx, max_shift)
+                for k in self.keys
             )
             self.values = tuple(
-                dynamic_roll(v, padding[:, None], axis=2) for v in self.values
+                _roll_quantized_prefix(v, shifts, self._idx, max_shift)
+                for v in self.values
             )
         self.offset -= padding
         self.left_padding += padding
@@ -1882,26 +1964,30 @@ class BatchQuantizedKVCache(_BaseCache):
         el_per_int = 8 * mx.uint32.size // self.bits
 
         if self.keys is None or (prev + num_steps) > self.keys[0].shape[-2]:
-            new_steps = (self.step + num_steps - 1) // self.step * self.step
-            shape = (B, n_kv_heads, new_steps)
+            capacity = _batch_quantized_capacity(prev + num_steps, self.step)
+            shape = (B, n_kv_heads, capacity)
 
             def _init(dim):
+                if self.mode == "nvfp4":
+                    return (
+                        mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
+                        mx.zeros((*shape, dim // self.group_size), dtype=mx.uint8),
+                    )
                 return (
                     mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
                     mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
                     mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
                 )
 
-            def _expand(x):
+            def _grow(x):
                 new_x = mx.zeros((*shape, x.shape[-1]), dtype=x.dtype)
-                return mx.concatenate([x, new_x], axis=-2)
+                if prev:
+                    new_x[..., :prev, :] = x[..., :prev, :]
+                return new_x
 
             if self.keys is not None:
-                if prev % self.step != 0:
-                    self.keys = tuple(k[..., :prev, :] for k in self.keys)
-                    self.values = tuple(v[..., :prev, :] for v in self.values)
-                self.keys = tuple(_expand(k) for k in self.keys)
-                self.values = tuple(_expand(v) for v in self.values)
+                self.keys = tuple(_grow(k) for k in self.keys)
+                self.values = tuple(_grow(v) for v in self.values)
             else:
                 self.keys = _init(k_head_dim)
                 self.values = _init(v_head_dim)
@@ -1909,8 +1995,12 @@ class BatchQuantizedKVCache(_BaseCache):
         self.offset += num_steps
         self._idx += num_steps
 
-        q_keys = mx.quantize(keys, group_size=self.group_size, bits=self.bits)
-        q_values = mx.quantize(values, group_size=self.group_size, bits=self.bits)
+        q_keys = _quantize_kv_tensor(
+            keys, group_size=self.group_size, bits=self.bits, mode=self.mode
+        )
+        q_values = _quantize_kv_tensor(
+            values, group_size=self.group_size, bits=self.bits, mode=self.mode
+        )
         for i in range(len(self.keys)):
             self.keys[i][..., prev : self._idx, :] = q_keys[i]
             self.values[i][..., prev : self._idx, :] = q_values[i]
@@ -1928,12 +2018,19 @@ class BatchQuantizedKVCache(_BaseCache):
         if self.keys is None or self._idx == 0:
             return None, None
         return _dequantize_uniform(
-            self.keys, self.values, self._idx, self.group_size, self.bits
+            self.keys,
+            self.values,
+            self._idx,
+            self.group_size,
+            self.bits,
+            mode=getattr(self, "mode", "affine"),
         )
 
     def extract(self, idx):
         """Extract one batch row as a single-sequence QuantizedKVCache."""
-        cache = QuantizedKVCache(group_size=self.group_size, bits=self.bits)
+        cache = QuantizedKVCache(
+            group_size=self.group_size, bits=self.bits, mode=getattr(self, "mode", "affine")
+        )
         if self.keys is None or self._idx == 0:
             return cache
         padding = int(self.left_padding[idx].item())
@@ -1977,7 +2074,9 @@ class BatchQuantizedKVCache(_BaseCache):
         max_idx = max(self._idx, other._idx)
         self_len = 0 if self.keys is None else self.keys[0].shape[-2]
         other_len = 0 if other.keys is None else other.keys[0].shape[-2]
-        max_size = max(max_idx, self_len, other_len)
+        max_size = max(
+            _batch_quantized_capacity(max_idx + 1, self.step), self_len, other_len
+        )
         ref_keys = self.keys if self.keys is not None else other.keys
         ref_values = self.values if self.values is not None else other.values
 
@@ -2043,16 +2142,79 @@ class BatchQuantizedKVCache(_BaseCache):
     @state.setter
     def state(self, val):
         self.keys, self.values, self.offset, self.left_padding = val
-        if self.keys is not None:
-            self._idx = self.keys[0].shape[2]
+        self._idx = 0 if self.keys is None else int(self.keys[0].shape[2])
+
+    @classmethod
+    def merge(cls, caches):
+        if not caches:
+            return cls([])
+        group_size = caches[0].group_size
+        bits = caches[0].bits
+        mode = getattr(caches[0], "mode", "affine")
+        for c in caches[1:]:
+            if (
+                c.group_size != group_size
+                or c.bits != bits
+                or getattr(c, "mode", "affine") != mode
+            ):
+                raise ValueError(
+                    "Cannot merge quantized caches with mismatched (group_size, bits, mode)"
+                )
+        lengths = [int(c.size() if hasattr(c, "size") else c.offset) for c in caches]
+        max_length = max(lengths)
+        if max_length == 0:
+            return cls([0] * len(caches), group_size=group_size, bits=bits, mode=mode)
+
+        padding = [max_length - length for length in lengths]
+        sample = next((c for c in caches if c.keys is not None), None)
+        if sample is None:
+            return cls([0] * len(caches), group_size=group_size, bits=bits, mode=mode)
+
+        batch_size = len(caches)
+        num_heads = int(sample.keys[0].shape[1])
+        merged_k = tuple(
+            mx.zeros(
+                (batch_size, num_heads, max_length, int(part.shape[3])),
+                dtype=part.dtype,
+            )
+            for part in sample.keys
+        )
+        merged_v = tuple(
+            mx.zeros(
+                (batch_size, num_heads, max_length, int(part.shape[3])),
+                dtype=part.dtype,
+            )
+            for part in sample.values
+        )
+        for i, (p, c) in enumerate(zip(padding, caches)):
+            if c.keys is None or c.offset == 0:
+                continue
+            end = p + int(c.offset)
+            for j in range(len(merged_k)):
+                merged_k[j][i : i + 1, :, p:end, :] = c.keys[j][..., : c.offset, :]
+                merged_v[j][i : i + 1, :, p:end, :] = c.values[j][..., : c.offset, :]
+
+        cache = cls(padding, group_size=group_size, bits=bits, mode=mode)
+        cache.keys = merged_k
+        cache.values = merged_v
+        cache.offset += max_length
+        cache._idx = max_length
+        return cache
 
     @property
     def meta_state(self):
+        if getattr(self, "mode", "affine") != "affine":
+            return tuple(map(str, (self._idx, self.group_size, self.bits, self.mode)))
         return tuple(map(str, (self._idx, self.group_size, self.bits)))
 
     @meta_state.setter
     def meta_state(self, v):
-        self._idx, self.group_size, self.bits = map(int, v)
+        if len(v) >= 4:
+            self._idx, self.group_size, self.bits = map(int, v[:3])
+            self.mode = str(v[3])
+        else:
+            self._idx, self.group_size, self.bits = map(int, v)
+            self.mode = "affine"
 
     def is_trimmable(self):
         return True
@@ -2085,49 +2247,6 @@ class BatchQuantizedKVCache(_BaseCache):
             total += sum(x.nbytes for x in self.keys)
             total += sum(x.nbytes for x in self.values)
         return total
-
-    @classmethod
-    def merge(cls, caches):
-        if not caches:
-            return cls([])
-        group_size, bits = caches[0].group_size, caches[0].bits
-        if any(c.group_size != group_size or c.bits != bits for c in caches[1:]):
-            raise ValueError("Cannot merge quantized KV caches with different configs")
-        lengths = [int(c.offset) for c in caches]
-        max_len = max(lengths)
-        left_padding = [max_len - length for length in lengths]
-        out = cls(left_padding, group_size=group_size, bits=bits)
-        sample = next((c for c in caches if c.keys is not None), None)
-        if sample is None or max_len == 0:
-            return out
-
-        def _row(c, attr):
-            src, ref = getattr(c, attr), getattr(sample, attr)
-            if src is None:
-                return tuple(
-                    mx.zeros((1, p.shape[1], max_len, p.shape[3]), dtype=p.dtype)
-                    for p in ref
-                )
-            pad = max_len - int(c.offset)
-            parts = tuple(p[:, :, : int(c.offset), :] for p in src)
-            return (
-                tuple(mx.pad(p, [(0, 0), (0, 0), (pad, 0), (0, 0)]) for p in parts)
-                if pad
-                else parts
-            )
-
-        k_rows = [_row(c, "keys") for c in caches]
-        v_rows = [_row(c, "values") for c in caches]
-        out.keys = tuple(
-            mx.concatenate([r[i] for r in k_rows], axis=0) for i in range(3)
-        )
-        out.values = tuple(
-            mx.concatenate([r[i] for r in v_rows], axis=0) for i in range(3)
-        )
-        out.offset = mx.array(lengths, dtype=mx.int32)
-        out.left_padding = mx.array(left_padding, dtype=mx.int32)
-        out._idx = max_len
-        return out
 
     def make_mask(self, N: int, return_array: bool = False, **kwargs):
         return create_causal_mask(

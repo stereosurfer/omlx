@@ -1331,6 +1331,24 @@ def test_qwen4_pricing_tracks_execution_route():
             query_tokens=n,
             cache_tokens=2048,
             position_ids=equal,
+            prompt_cache=[QSAQuantizedKVCache(group_size=64, bits=8)],
+        )
+        is True
+    )
+    assert (
+        route(
+            query_tokens=n,
+            cache_tokens=2048,
+            position_ids=equal,
+            prompt_cache=[QSAQuantizedKVCache(group_size=64, bits=2)],
+        )
+        is False
+    )
+    assert (
+        route(
+            query_tokens=n,
+            cache_tokens=2048,
+            position_ids=equal,
             prompt_cache=[_OtherQSACache()],
         )
         is False

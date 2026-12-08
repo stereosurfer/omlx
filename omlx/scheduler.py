@@ -1433,10 +1433,14 @@ _KNOWN_SLICEABLE_CACHE_TYPES = frozenset(
         "BatchAffine8KVCache",
         "ChunkedKVCache",
         "MiniMaxM3KVCache",
-        # Both QSA handlers support block slicing, so their growing KV and
+        # QSA handlers support block slicing, so their growing KV and
         # index state must not be copied into every boundary snapshot.
         "QSAKVCache",
         "QSAQuantizedKVCache",
+        "QSANVFP4KVCache",
+        "QSANVFP4BF16KVCache",
+        "QSAInt8FP8KVCache",
+        "QSAFP8IndexKVCache",
     }
 )
 
@@ -1456,8 +1460,16 @@ _QSA_KV_CACHE_TYPES = frozenset(
     {
         "QSAKVCache",
         "QSAQuantizedKVCache",
+        "QSANVFP4KVCache",
+        "QSANVFP4BF16KVCache",
+        "QSAInt8FP8KVCache",
+        "QSAFP8IndexKVCache",
         "BatchQSAKVCache",
         "BatchQSAQuantizedKVCache",
+        "BatchQSANVFP4KVCache",
+        "BatchQSANVFP4BF16KVCache",
+        "BatchQSAInt8FP8KVCache",
+        "BatchQSAFP8IndexKVCache",
     }
 )
 
@@ -4446,10 +4458,25 @@ class Scheduler:
             return False
 
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
+        # QAT NVFP4 / INT8-FP8 QSA caches are constructed natively in make_cache()
+        # and must not run through post-prefill TurboQuant conversion.
+        if scheme == "nvfp4":
+            return False
         uniform_qsa = scheme in ("affine4", "affine8")
 
         def _ok(c: Any) -> bool:
             class_name = type(c).__name__
+            if class_name in (
+                "QSANVFP4KVCache",
+                "QSANVFP4BF16KVCache",
+                "QSAInt8FP8KVCache",
+                "QSAFP8IndexKVCache",
+                "BatchQSANVFP4KVCache",
+                "BatchQSANVFP4BF16KVCache",
+                "BatchQSAInt8FP8KVCache",
+                "BatchQSAFP8IndexKVCache",
+            ):
+                return False
             if uniform_qsa and class_name in _QSA_KV_CACHE_TYPES:
                 return True
             # Unlimited-OCR's DASH caches keep router state beside K/V and its
@@ -4742,9 +4769,27 @@ class Scheduler:
                 for cache in prompt_cache
                 if callable(getattr(cache, "reserve_index_capacity", None))
             ]
+            def _gathered_qsa_cache_ok(cache: Any) -> bool:
+                name = type(cache).__name__
+                if name in {"QSAKVCache", "QSAFP8IndexKVCache"}:
+                    return True
+                if name in {"QSANVFP4KVCache", "QSANVFP4BF16KVCache"}:
+                    return (
+                        getattr(cache, "mode", None) == "nvfp4"
+                        and getattr(cache, "group_size", None) == 16
+                        and getattr(cache, "bits", None) == 4
+                    )
+                if name in {"QSAQuantizedKVCache", "QSAInt8FP8KVCache"}:
+                    mode = getattr(cache, "mode", "affine")
+                    gs = getattr(cache, "group_size", None)
+                    bits = getattr(cache, "bits", None)
+                    return (mode == "affine" and gs == 64 and bits in (4, 8)) or (
+                        mode == "nvfp4" and gs == 16 and bits == 4
+                    )
+                return False
+
             if not qsa_caches or any(
-                type(cache).__name__ not in ("QSAKVCache", "QSAQuantizedKVCache")
-                for cache in qsa_caches
+                not _gathered_qsa_cache_ok(cache) for cache in qsa_caches
             ):
                 return False
         monitor = getattr(self, "memory_monitor", None)
@@ -18037,6 +18082,8 @@ class Scheduler:
         skip_last = self._turboquant_skip_last and len(kv_indices) > 1
         last_kv_idx = kv_indices[-1] if skip_last else -1
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
+        if scheme == "nvfp4":
+            return layer_cache_types
         packed_type = {
             "affine4": "Affine4KVCache",
             "affine8": "Affine8KVCache",
@@ -18044,7 +18091,11 @@ class Scheduler:
         for idx in kv_indices:
             if idx != last_kv_idx and idx < len(layer_cache_types):
                 if _is_qsa_kv_cache(cache_list[idx]):
-                    layer_cache_types[idx] = "QSAQuantizedKVCache"
+                    if (
+                        type(cache_list[idx]).__name__ == "QSAKVCache"
+                        and scheme in ("affine4", "affine8")
+                    ):
+                        layer_cache_types[idx] = "QSAQuantizedKVCache"
                 else:
                     layer_cache_types[idx] = packed_type
 

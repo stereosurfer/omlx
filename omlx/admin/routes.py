@@ -471,6 +471,9 @@ class ModelSettingsRequest(BaseModel):
     preserve_thinking: bool | None = None
     cache_reasoning_output: bool | None = None
     qwen4_ple_ssd_offload: bool | None = None
+    qwen4_qsa_kv_bits: int | None = None
+    qwen4_qsa_kv_dtype: str | None = None
+    qwen4_qsa_indexer_kv_dtype: str | None = None
     deepseek_v41_engram_ssd_offload: bool | None = None
     hy4_engram_ssd_offload: bool | None = None
     deepseek_v41_ced_prefill_enabled: bool | None = None
@@ -3325,6 +3328,60 @@ async def update_model_settings(
         current_settings.qwen4_ple_ssd_offload = bool(
             request.qwen4_ple_ssd_offload
             and is_qwen4_exp_model_type(entry.config_model_type)
+        )
+    if "qwen4_qsa_kv_bits" in sent:
+        bits = request.qwen4_qsa_kv_bits
+        if bits is not None and (isinstance(bits, bool) or bits != 8):
+            raise HTTPException(
+                status_code=400, detail="qwen4_qsa_kv_bits must be null or 8"
+            )
+        current_settings.qwen4_qsa_kv_bits = (
+            bits if is_qwen4_exp_model_type(entry.config_model_type) else None
+        )
+    if "qwen4_qsa_kv_dtype" in sent:
+        raw_dtype = request.qwen4_qsa_kv_dtype
+        if raw_dtype is not None:
+            norm_dtype = str(raw_dtype).strip().lower()
+            if norm_dtype in ("", "none", "bf16"):
+                norm_dtype = None
+            elif norm_dtype not in ("int8", "nvfp4"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="qwen4_qsa_kv_dtype must be null, 'int8', or 'nvfp4'",
+                )
+        else:
+            norm_dtype = None
+        current_settings.qwen4_qsa_kv_dtype = (
+            norm_dtype if is_qwen4_exp_model_type(entry.config_model_type) else None
+        )
+    if "qwen4_qsa_indexer_kv_dtype" in sent:
+        raw_idx = request.qwen4_qsa_indexer_kv_dtype
+        norm_idx = str(raw_idx or "auto").strip().lower()
+        if norm_idx not in ("auto", "bf16", "fp8"):
+            raise HTTPException(
+                status_code=400,
+                detail="qwen4_qsa_indexer_kv_dtype must be 'auto', 'bf16', or 'fp8'",
+            )
+        current_settings.qwen4_qsa_indexer_kv_dtype = (
+            norm_idx if is_qwen4_exp_model_type(entry.config_model_type) else "auto"
+        )
+    if (
+        current_settings.qwen4_qsa_kv_dtype == "nvfp4"
+        and current_settings.qwen4_qsa_kv_bits == 8
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="qwen4_qsa_kv_dtype='nvfp4' cannot be combined with qwen4_qsa_kv_bits=8",
+        )
+    if (
+        current_settings.qwen4_qsa_kv_dtype == "nvfp4"
+        and str(entry.config_model_type or "").strip().lower() == "qwen4_exp"
+    ):
+        logger.warning(
+            "Saved qwen4_qsa_kv_dtype='nvfp4' for Qwen3.8-Flash-Next (model_type=qwen4_exp, "
+            "model=%s): vLLM's Flash-Next recipe specifies FP8 KV without NVFP4 KV QAT, so "
+            "4-bit KV quantization may degrade generation quality.",
+            entry.name,
         )
     if "deepseek_v41_engram_ssd_offload" in sent:
         is_deepseek_v41 = (entry.config_model_type or "").replace(
