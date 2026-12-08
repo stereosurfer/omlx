@@ -418,3 +418,12 @@ def test_exposed_profile_forwards_thinking_controls_and_loop_passes(tmp_path):
     assert resolved.thinking_presence_penalty == 0.15
     assert resolved.loop_passes == 1
     assert resolved.loop_non_thinking_passes == 1
+
+
+def test_grammar_reasoning_parser_recognizes_qwen4_model_types():
+    from types import SimpleNamespace
+
+    from omlx import server
+
+    assert server._grammar_reasoning_parser(SimpleNamespace(model_type="qwen4_moe"), None) == "qwen4"
+    assert server._grammar_reasoning_parser(SimpleNamespace(model_type="qwen4_exp"), None) == "qwen4"
