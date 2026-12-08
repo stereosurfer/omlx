@@ -8766,6 +8766,46 @@ class Qwen4ExpModel(nn.Module):
         self._loop_has_coda_lora = bool(loop.lora_sites("coda"))
         self._omlx_loop_signature = loop.signature
 
+    @staticmethod
+    def _realign_qsa_tails_for_mask(
+        caches: list[Any] | None, *, target_verify: bool, seq_len: int
+    ) -> None:
+        if target_verify or seq_len <= 1 or not caches:
+            return
+        for c in caches:
+            if type(c) is BatchQSAKVCache and c.ragged_tails():
+                c.realign_tails()
+
+    @staticmethod
+    def _full_attention_mask_for_layer(
+        hidden_states: mx.array,
+        fa_cache: Any,
+        fa_mask: Any,
+        layer_cache: Any,
+    ):
+        if (
+            layer_cache is None
+            or layer_cache is fa_cache
+            or not isinstance(fa_mask, mx.array)
+        ):
+            return fa_mask
+        if (
+            type(layer_cache) is type(fa_cache)
+            and getattr(layer_cache, "_idx", None) == getattr(fa_cache, "_idx", None)
+            and (
+                layer_cache.ragged_tails()
+                if hasattr(layer_cache, "ragged_tails")
+                else None
+            )
+            == (
+                fa_cache.ragged_tails()
+                if hasattr(fa_cache, "ragged_tails")
+                else None
+            )
+        ):
+            return fa_mask
+        return _create_qwen3_5_attention_mask(hidden_states, layer_cache)
+
     def _run_loop_segment(
         self,
         h,
@@ -8786,6 +8826,9 @@ class Qwen4ExpModel(nn.Module):
         captured_by_id: Optional[dict[int, Any]] = None,
         skip_first_draft_capture: bool = False,
     ):
+        self._realign_qsa_tails_for_mask(
+            caches, target_verify=target_verify, seq_len=int(h.shape[1])
+        )
         fa_cache = next(
             (c for layer, c in zip(layers, caches) if not layer.is_linear), None
         )
@@ -8818,7 +8861,13 @@ class Qwen4ExpModel(nn.Module):
                 )
                 else None
             )
-            layer_mask = ssm_mask if layer.is_linear else fa_mask
+            layer_mask = (
+                ssm_mask
+                if layer.is_linear
+                else self._full_attention_mask_for_layer(
+                    h, fa_cache, fa_mask, layer_cache
+                )
+            )
             token = _LOOP_LORA_SCOPE.set(lora_scope)
             try:
                 h = layer(
@@ -9231,6 +9280,9 @@ class Qwen4ExpModel(nn.Module):
             )
             out = loop.workspace_entry(p, anchor, m_prev, row_exact=row_exact)
             pass_caches = core_caches[p]
+            self._realign_qsa_tails_for_mask(
+                pass_caches, target_verify=target_verify, seq_len=int(out.shape[1])
+            )
             fa_cache = next(
                 (c for l, c in zip(core, pass_caches) if not l.is_linear), None
             )
@@ -9273,7 +9325,13 @@ class Qwen4ExpModel(nn.Module):
                     )
                     else None
                 )
-                layer_mask = ssm_mask if layer.is_linear else fa_mask
+                layer_mask = (
+                    ssm_mask
+                    if layer.is_linear
+                    else self._full_attention_mask_for_layer(
+                        out, fa_cache, fa_mask, layer_cache
+                    )
+                )
                 token = _LOOP_LORA_SCOPE.set(("core", p, row_exact))
                 try:
                     out = layer(
@@ -9493,6 +9551,10 @@ class Qwen4ExpModel(nn.Module):
             if hasattr(layer_cache, "_qwen3_5_decode_left_padding"):
                 delattr(layer_cache, "_qwen3_5_decode_left_padding")
 
+        target_verify = gdn_sink is not None
+        self._realign_qsa_tails_for_mask(
+            cache, target_verify=target_verify, seq_len=int(hidden_states.shape[1])
+        )
         fa_cache = cache[self.fa_idx]
         fa_masks = {
             type(fa_cache): _create_qwen3_5_attention_mask(hidden_states, fa_cache)
@@ -9509,7 +9571,6 @@ class Qwen4ExpModel(nn.Module):
             owner = getattr(self, "_omlx_mtp_prime_host", None)
             if owner is not None and getattr(owner(), "_omlx_drafter", None) is not None:
                 draft_capture = _DRAFT_FEATURES[self.args.model_type]
-        target_verify = gdn_sink is not None
         # Each layer's tail residual write stays pending and is applied inside
         # the next hyper-connection norm; ``hidden_states`` is the residual
         # before it.
@@ -9538,7 +9599,9 @@ class Qwen4ExpModel(nn.Module):
                     fa_masks[type(layer_cache)] = _create_qwen3_5_attention_mask(
                         block, layer_cache
                     )
-                layer_mask = fa_masks[type(layer_cache)]
+                layer_mask = self._full_attention_mask_for_layer(
+                    hidden_states, fa_cache, fa_masks[type(layer_cache)], layer_cache
+                )
             hidden_states = layer(
                 hidden_states,
                 inputs,
@@ -10067,6 +10130,17 @@ class LanguageModel(Qwen3_5LanguageModel):
         """Restore PLE state to the accepted prefix after inherited rollback."""
         accepted_values = self._normalize_accepted_counts(accepted)
         active_caches = self.model._active_loop_caches(caches, len(accepted_values))
+        # In mixed batches (e.g. affine4 with skip_last=True, or mixed QSA schemes),
+        # specialized QSA subclasses use stock/fixed rollback while BatchQSAKVCache
+        # cannot mix deferred common-tail trimming without desyncing shared masks.
+        if active_caches and any(
+            isinstance(c, BatchQSAKVCache) and type(c) is not BatchQSAKVCache
+            for c in active_caches
+        ):
+            for c in active_caches:
+                if type(c) is BatchQSAKVCache:
+                    if c.ragged_tails():
+                        c.realign_tails()
 
         pending = []
         try:
