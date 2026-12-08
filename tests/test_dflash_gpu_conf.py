@@ -97,18 +97,31 @@ def test_env_resolvers_defaults_and_overrides(monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     assert resolve_min_conf() == 0.0
-    assert resolve_conf_mode() == "per_step"
+    assert resolve_min_conf(default=0.35) == pytest.approx(0.35)
+    assert resolve_conf_mode() == "cumulative"
     assert resolve_conf_source() == "top16"
     assert resolve_conf_batch_agg() == "mean"
     assert resolve_conf_sync_mode() == "sync"
 
+    # Fused-eligible DFlash2 drafter defaults to 0.35 + cumulative in both adaptive & dflash modes
+    for adp in (True, False):
+        default_drafter = _fused_selector_drafter(adaptive=adp)
+        assert default_drafter.min_conf == pytest.approx(0.35)
+        assert default_drafter.conf_mode == "cumulative"
+
+    # Explicit disable overrides default=0.35
+    for off_val in ("0", "0.0", "off", "false", "none"):
+        monkeypatch.setenv("OMLX_DFLASH_MIN_CONF", off_val)
+        assert resolve_min_conf(default=0.35) == 0.0
+        assert _fused_selector_drafter().min_conf == 0.0
+
     monkeypatch.setenv("OMLX_DFLASH_MIN_CONF", "0.35")
-    monkeypatch.setenv("OMLX_DFLASH_CONF_MODE", "cumulative")
+    monkeypatch.setenv("OMLX_DFLASH_CONF_MODE", "per_step")
     monkeypatch.setenv("OMLX_DFLASH_CONF_SOURCE", "full_lse")
     monkeypatch.setenv("OMLX_DFLASH_CONF_BATCH_AGG", "max")
     monkeypatch.setenv("OMLX_DFLASH_CONF_SYNC_MODE", "zero_sync")
     assert resolve_min_conf() == pytest.approx(0.35)
-    assert resolve_conf_mode() == "cumulative"
+    assert resolve_conf_mode() == "per_step"
     assert resolve_conf_source() == "full_lse"
     assert resolve_conf_batch_agg() == "max"
     assert resolve_conf_sync_mode() == "zero_sync"
@@ -298,20 +311,28 @@ def test_c4_batch_mean_non_collapse_and_zero_sync_adaptation(monkeypatch):
     assert a2.item_calls == 0
 
 
-def test_default_min_conf_zero_does_not_invoke_select_conf_kernel(monkeypatch):
-    drafter = _fused_selector_drafter(min_conf=0.0)
+def _env_disabled_drafter(monkeypatch):
+    monkeypatch.setenv("OMLX_DFLASH_MIN_CONF", "0")
+    return _fused_selector_drafter()
 
+
+def test_default_min_conf_zero_does_not_invoke_select_conf_kernel(monkeypatch):
     def _boom():
         raise AssertionError("select_conf_kernel must not run when min_conf == 0.0")
 
     monkeypatch.setattr(kernels, "select_conf_kernel", _boom)
-    drafter.seed("u0", [mx.random.normal((1, 3, 32)), mx.random.normal((1, 3, 32))])
-    state = SimpleNamespace(uid="u0", depth=7, chain=True, copy_drafts=False)
-    drafter.draft([(None, state, None, mx.array([1], dtype=mx.int32), None)])
-    mx.eval(state.drafts)
-    assert state.drafts.shape == (7,)
-    assert state._conf_keep_arr is None
-    assert drafter.resolve_verify_depth([state], min_drafts=0) is None
+
+    for drafter in (
+        _fused_selector_drafter(min_conf=0.0),
+        _env_disabled_drafter(monkeypatch),
+    ):
+        drafter.seed("u0", [mx.random.normal((1, 3, 32)), mx.random.normal((1, 3, 32))])
+        state = SimpleNamespace(uid="u0", depth=7, chain=True, copy_drafts=False)
+        drafter.draft([(None, state, None, mx.array([1], dtype=mx.int32), None)])
+        mx.eval(state.drafts)
+        assert state.drafts.shape == (7,)
+        assert state._conf_keep_arr is None
+        assert drafter.resolve_verify_depth([state], min_drafts=0) is None
 
 
 def test_conf_batch_ladder_snap_and_single_row_passthrough():

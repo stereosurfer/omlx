@@ -20,6 +20,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -355,6 +356,11 @@ def load_dflash_drafter(
         if softcap_mode == "after_correction"
         else None
     )
+    explicit_min_conf = (
+        0.0
+        if verify_mode == "off" and not os.environ.get("OMLX_DFLASH_MIN_CONF", "").strip()
+        else None
+    )
     drafter = DFlashDrafter(
         model,
         block_size=block,
@@ -365,17 +371,20 @@ def load_dflash_drafter(
         mask_embedding=mask_embedding,
         post_softcap=post_softcap,
         valid_vocab_size=valid_vocab_size,
+        min_conf=explicit_min_conf,
     )
     if getattr(language_model, "model_type", None) == "qwen4_moe_text":
         drafter.context_copy = True
         drafter.wide_after_one_window = True
     logger.info(
-        "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
+        "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s min_conf=%.2f conf_mode=%s",
         path,
         drafter.kind,
         block,
         drafter.adaptive,
         drafter.target_layer_ids,
+        drafter.min_conf,
+        drafter.conf_mode,
     )
     return drafter
 

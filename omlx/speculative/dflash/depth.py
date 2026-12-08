@@ -12,6 +12,8 @@ import mlx.core as mx
 
 from ...patches.mlx_lm_mtp import batch_generator as bg
 
+DEFAULT_DFLASH2_MIN_CONF = 0.35
+DEFAULT_CONF_MODE = "cumulative"
 VALID_CONF_MODES = ("per_step", "cumulative")
 VALID_CONF_SOURCES = ("top16", "full_lse")
 VALID_CONF_BATCH_AGGS = ("mean", "max", "min")
@@ -357,7 +359,7 @@ class DraftDepthController:
         )
 
 
-def resolve_min_conf(explicit: float | None = None) -> float:
+def resolve_min_conf(explicit: float | None = None, *, default: float = 0.0) -> float:
     """Resolve per-step draft confidence threshold (0.0 disables truncation)."""
     if explicit is not None:
         if isinstance(explicit, bool) or not isinstance(explicit, (int, float)):
@@ -368,13 +370,16 @@ def resolve_min_conf(explicit: float | None = None) -> float:
         if not 0.0 <= value <= 1.0:
             raise ValueError(f"dflash_min_conf must be in [0, 1], got {value!r}")
         return value
-    raw = os.environ.get("OMLX_DFLASH_MIN_CONF", "").strip()
-    if not raw:
+    raw = os.environ.get("OMLX_DFLASH_MIN_CONF")
+    if raw is None or not raw.strip():
+        return float(default)
+    cleaned = raw.strip().lower()
+    if cleaned in ("0", "0.0", "off", "false", "none"):
         return 0.0
     try:
-        value = float(raw)
+        value = float(cleaned)
     except ValueError:
-        return 0.0
+        return float(default)
     return value if 0.0 < value <= 1.0 else 0.0
 
 
@@ -392,7 +397,7 @@ def _resolve_enum_opt(
 
 def resolve_conf_mode(explicit: str | None = None) -> str:
     return _resolve_enum_opt(
-        explicit, "OMLX_DFLASH_CONF_MODE", VALID_CONF_MODES, "per_step", "dflash_conf_mode"
+        explicit, "OMLX_DFLASH_CONF_MODE", VALID_CONF_MODES, DEFAULT_CONF_MODE, "dflash_conf_mode"
     )
 
 

@@ -137,18 +137,23 @@ def sample_candidates(scores: mx.array, sampler) -> tuple[mx.array, mx.array]:
     return pick, scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
 
 
-def fused_select_eligible(selector, hidden) -> bool:
+def fused_select_supported(selector) -> bool:
+    if selector is None:
+        return False
     pcb = getattr(selector.predecessor_codebook, "weight", None)
     scb = getattr(selector.successor_codebook, "weight", None)
     return (
-        selector.top_k == 16
+        getattr(selector, "top_k", None) == 16
         and isinstance(pcb, mx.array)
         and isinstance(scb, mx.array)
         and not hasattr(selector.predecessor_codebook, "scales")
         and not hasattr(selector.successor_codebook, "scales")
         and pcb.shape[-1] % 32 == 0
-        and hidden.shape[1] <= 32
     )
+
+
+def fused_select_eligible(selector, hidden) -> bool:
+    return fused_select_supported(selector) and hidden.shape[1] <= 32
 
 
 def select_fused(

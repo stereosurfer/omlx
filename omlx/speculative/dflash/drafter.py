@@ -17,6 +17,7 @@ from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from . import kernels, selection, variants
 from .depth import (
+    DEFAULT_DFLASH2_MIN_CONF,
     DepthStats,
     DraftDepthController,
     extract_draft_confidences,
@@ -152,7 +153,17 @@ class DFlashDrafter:
         self.mask_embedding = mask_embedding
         self.post_softcap = float(post_softcap) if post_softcap else None
         self.valid_vocab_size = int(valid_vocab_size) if valid_vocab_size else None
-        self.min_conf = resolve_min_conf(min_conf)
+        default_min_conf = (
+            DEFAULT_DFLASH2_MIN_CONF
+            if (
+                int(block_size) - 1 <= 32
+                and selection.fused_select_supported(
+                    getattr(model, "candidate_selector", None)
+                )
+            )
+            else 0.0
+        )
+        self.min_conf = resolve_min_conf(min_conf, default=default_min_conf)
         self.conf_mode = resolve_conf_mode(conf_mode)
         self.conf_source = resolve_conf_source(conf_source)
         self.conf_batch_agg = resolve_conf_batch_agg(conf_batch_agg)
