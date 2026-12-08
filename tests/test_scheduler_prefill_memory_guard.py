@@ -1335,12 +1335,69 @@ def test_qwen4_pricing_tracks_execution_route():
     assert route(query_tokens=15, cache_tokens=2048) is False
     assert route(query_tokens=16, cache_tokens=2048) is True
 
-    assert route(
-        query_tokens=32, cache_tokens=2048, prompt_cache=[QSAKVCache()]
-    ) is True
-    assert route(
-        query_tokens=32, cache_tokens=2048, prompt_cache=[QSAQuantizedKVCache()]
-    ) is True
+    # Without position info the chunk is assumed text: execution gathers it.
+    assert route(query_tokens=2048, cache_tokens=2048) is True
+
+    # VLM text chunks (broadcast-identical mRoPE planes) gather exactly like
+    # execution; image-region chunks (differing planes) stay dense-priced.
+    n = 32
+    equal = mx.zeros((3, 1, n), dtype=mx.int64)
+    differing = mx.zeros((3, 1, n), dtype=mx.int64)
+    differing[2] = differing[2] + 1
+    assert route(query_tokens=n, cache_tokens=2048, position_ids=equal) is True
+    assert route(query_tokens=n, cache_tokens=2048, position_ids=differing) is False
+
+    # Both float and quantized singleton QSA caches run on the gathered prefill
+    # route; non-singleton or foreign QSA caches stay dense-priced.
+    class _OtherQSACache:
+        def reserve_index_capacity(self, tokens):
+            del tokens
+
+    assert (
+        route(
+            query_tokens=n,
+            cache_tokens=2048,
+            position_ids=equal,
+            prompt_cache=[QSAKVCache()],
+        )
+        is True
+    )
+    assert (
+        route(
+            query_tokens=n,
+            cache_tokens=2048,
+            position_ids=equal,
+            prompt_cache=[QSAQuantizedKVCache()],
+        )
+        is True
+    )
+    assert (
+        route(
+            query_tokens=n,
+            cache_tokens=2048,
+            position_ids=equal,
+            prompt_cache=[QSAQuantizedKVCache(group_size=64, bits=8)],
+        )
+        is True
+    )
+    assert (
+        route(
+            query_tokens=n,
+            cache_tokens=2048,
+            position_ids=equal,
+            prompt_cache=[QSAQuantizedKVCache(group_size=64, bits=2)],
+        )
+        is False
+    )
+    assert (
+        route(
+            query_tokens=n,
+            cache_tokens=2048,
+            position_ids=equal,
+            prompt_cache=[_OtherQSACache()],
+        )
+        is False
+    )
 
 
 def test_qwen4_preflight_doors_admit_at_the_gathered_price():
