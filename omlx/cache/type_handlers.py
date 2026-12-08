@@ -2348,7 +2348,10 @@ class Qwen4QSANVFP4KVCacheHandler(Qwen4QSAKVCacheHandler):
         return seq_len
 
     def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
-        keys, values, compressed, _, _ = cache_obj.state
+        if getattr(cache_obj, "_bf16_resident", False):
+            keys, values, compressed, _, _ = cache_obj._export_nvfp4_state()
+        else:
+            keys, values, compressed, _, _ = cache_obj.state
         if keys is None or values is None or compressed is None:
             elements = (None, None, None, None, None)
         else:
@@ -2474,7 +2477,10 @@ class Qwen4QSANVFP4BF16KVCacheHandler(Qwen4QSAKVCacheHandler):
         return seq_len
 
     def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
-        keys, values, index_keys, position_ids = cache_obj.state
+        if getattr(cache_obj, "_bf16_resident", False):
+            keys, values, index_keys, position_ids = cache_obj._export_nvfp4_state()
+        else:
+            keys, values, index_keys, position_ids = cache_obj.state
         if keys is None or values is None:
             elements = (None, None, None, None, None, None)
         else:
@@ -2796,11 +2802,16 @@ class _Qwen4BatchQSACompactHandlerBase(CacheTypeHandler):
         return (*kv_info, *meta_info, *idx_info)
 
     def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        state_tuple = (
+            cache_obj._export_nvfp4_state()
+            if (self._kv_arity == 2 and getattr(cache_obj, "_bf16_resident", False))
+            else cache_obj.state
+        )
         if self._compact_fp8:
-            kv_state, compressed, tail_keys, tail_pos = cache_obj.state
+            kv_state, compressed, tail_keys, tail_pos = state_tuple
             idx_parts = (compressed, tail_keys, _serialize_qsa_positions(tail_pos))
         else:
-            kv_state, index_keys, position_ids = cache_obj.state
+            kv_state, index_keys, position_ids = state_tuple
             idx_parts = (index_keys, _serialize_qsa_positions(position_ids))
         keys, values, offset, left_padding = kv_state
         if self._kv_arity == 1:
