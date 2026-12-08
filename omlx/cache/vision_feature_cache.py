@@ -36,6 +36,10 @@ from .paged_ssd_cache import (
     _unique_tmp_path,
     _write_safetensors_no_mx,
 )
+from .safetensors_nocache import (
+    nocache_header_scan_enabled,
+    read_safetensors_metadata_nocache,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -504,7 +508,10 @@ class VisionFeatureSSDCache:
             for file_path in subdir_path.glob("*.safetensors"):
                 scanned += 1
                 try:
-                    _, metadata = mx.load(str(file_path), return_metadata=True)
+                    if nocache_header_scan_enabled():
+                        metadata = read_safetensors_metadata_nocache(file_path)
+                    else:
+                        _, metadata = mx.load(str(file_path), return_metadata=True)
                     image_hash = metadata.get("image_hash", "")
                     model_name = metadata.get("model_name", "")
                     num_tensors = int(metadata.get("num_tensors", "1"))
