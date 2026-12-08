@@ -148,6 +148,8 @@ def _align_mixed_rows(caches):
             align = getattr(leaf, "_align_row_ends", None)
             if callable(align):
                 align()
+        elif callable(getattr(leaf, "_realign_qsa_tails", None)) and leaf._has_qsa_tails():
+            leaf._realign_qsa_tails()
         elif getattr(leaf, "__dict__", {}).get("_omlx_tail"):
             if deferred is None:
                 from .. import qwen35_deferred_realign as deferred

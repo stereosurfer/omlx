@@ -3775,6 +3775,159 @@ def test_looped_qwen4_exp_affine4_kv_with_mtp_verify_and_rollback(tmp_path):
     assert b_next.shape[0] == 2
 
 
+@pytest.mark.parametrize("looped", [True, False])
+def test_looped_qwen4_exp_affine4_skip_last_batched_verify_ragged_rollback_no_broadcast_mismatch(
+    tmp_path, monkeypatch, looped
+):
+    from omlx.patches import qwen35_deferred_realign as dr
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    dr.apply_qwen35_deferred_realign_patch()
+    from mlx_vlm.models.qwen4_exp.config import ModelConfig, TextConfig
+    from mlx_vlm.models.qwen4_exp.language import LanguageModel
+
+    monkeypatch.setenv("OMLX_QWEN4_M5_NAX_UNIFIED", "1")
+
+    layer_types = [
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "full_attention",
+    ]
+    text = TextConfig(
+        model_type="qwen4_exp_text",
+        hidden_size=64,
+        num_hidden_layers=8,
+        num_attention_heads=4,
+        linear_num_value_heads=4,
+        linear_num_key_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        num_experts=8,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=32,
+        moe_intermediate_size=32,
+        rms_norm_eps=1e-6,
+        vocab_size=128,
+        num_key_value_heads=2,
+        max_position_embeddings=256,
+        hc_count=4,
+        layer_types=layer_types,
+        ple_layer_ids=[],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=16,
+        indexer_compress_ratio=2,
+        mtp_num_hidden_layers=0,
+        tie_word_embeddings=True,
+        rope_parameters={
+            "rope_type": "default",
+            "mrope_section": [11, 11, 10],
+            "rope_theta": 10_000,
+            "partial_rotary_factor": 1.0,
+        },
+        head_dim=64,
+    )
+    language = LanguageModel(
+        text, ModelConfig(model_type="qwen4_exp", text_config=text, vision_config=None)
+    )
+    mx.eval(language.parameters())
+
+    if looped:
+        _loop_sidecar(
+            tmp_path,
+            hc=4,
+            d=64,
+            core=(2, 4),
+            passes=3,
+            mixer_layers=[3],
+            zero_gate=False,
+        )
+        _set_sidecar_loop_cd(tmp_path, omega=0.15, ref="first")
+        language.model.attach_loop(tmp_path)
+
+    def _quantize_skip_last(caches):
+        qsa_idxs = [i for i, c in enumerate(caches) if isinstance(c, qwen4_language.QSAKVCache)]
+        assert len(qsa_idxs) >= 2
+        out = list(caches)
+        for idx in qsa_idxs[:-1]:
+            out[idx] = out[idx].to_quantized(group_size=64, bits=4)
+        return out
+
+    def _run_sequence(min_ctx: str):
+        monkeypatch.setenv("OMLX_QWEN4_SPARSE_QSA_MIN_CTX", min_ctx)
+        p_a = mx.array([[(i % 100) + 1 for i in range(20)]], dtype=mx.int32)
+        p_b = mx.array([[(i % 100) + 5 for i in range(24)]], dtype=mx.int32)
+        ca = _quantize_skip_last(language.make_cache())
+        cb = _quantize_skip_last(language.make_cache())
+        mx.eval(language(p_a, cache=ca).logits)
+        mx.eval(language(p_b, cache=cb).logits)
+        batch_caches = []
+        for a, b in zip(ca, cb):
+            if hasattr(a, "merge"):
+                batch_caches.append(a.merge([a, b]))
+            else:
+                a.extend(b)
+                batch_caches.append(a)
+
+        w1 = mx.array([[10, 11, 12, 13], [20, 21, 22, 23]], dtype=mx.int32)
+        w2 = mx.array([[30, 31, 32, 33], [40, 41, 42, 43]], dtype=mx.int32)
+        w3 = mx.array([[50, 51, 52, 53], [60, 61, 62, 63]], dtype=mx.int32)
+
+        prev_defer = getattr(dr._state, "defer", False)
+        dr._state.defer = True
+        try:
+            set_verify_qmm_armed(True, row_exact=False)
+            try:
+                out1 = language(w1, cache=batch_caches, return_hidden=True)
+                mx.eval(out1.logits)
+                language.rollback_speculative_cache(
+                    batch_caches, out1.gdn_states, accepted=[3, 1], block_size=4
+                )
+
+                out2 = language(w2, cache=batch_caches, return_hidden=True)
+                mx.eval(out2.logits)
+                language.rollback_speculative_cache(
+                    batch_caches, out2.gdn_states, accepted=[1, 3], block_size=4
+                )
+
+                out3 = language(w3, cache=batch_caches, return_hidden=True)
+                mx.eval(out3.logits)
+                language.rollback_speculative_cache(
+                    batch_caches, out3.gdn_states, accepted=[2, 2], block_size=4
+                )
+            finally:
+                set_verify_qmm_armed(False)
+
+            qsa_caches = [
+                c
+                for c in batch_caches
+                if isinstance(c, qwen4_language.BatchQSAKVCache)
+            ]
+            idx_widths = {int(c.kv_cache._idx) for c in qsa_caches}
+            index_widths = {int(c.index_offset) for c in qsa_caches}
+            assert len(idx_widths) == 1, f"Mismatched QSA _idx across layers: {idx_widths}"
+            assert len(index_widths) == 1, f"Mismatched QSA index_offset: {index_widths}"
+
+            std_multi = language(mx.array([[70, 71], [72, 73]], dtype=mx.int32), cache=batch_caches).logits
+            std_dec = language(mx.array([[74], [75]], dtype=mx.int32), cache=batch_caches).logits
+            mx.eval(std_multi, std_dec)
+            return std_dec
+        finally:
+            dr._state.defer = prev_defer
+
+    ref_logits = _run_sequence("1000000")
+    got_logits = _run_sequence("8")
+    assert float(mx.max(mx.abs(got_logits - ref_logits)).item()) < 1e-4
+
+
 def test_looped_qwen4_exp_prefill_profile_counts_batch_qsa_quantized_and_helper_declines_loop(
     tmp_path,
 ):
