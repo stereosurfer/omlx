@@ -2856,6 +2856,10 @@ def contiguous_causal_gathered_qsa_decode(
             and keys[0].shape == values[0].shape
         ):
             is_q8 = True
+            if kv_group_size is None:
+                kv_group_size = 64
+            if kv_bits is None:
+                kv_bits = 8
             key_tokens = int(keys[0].shape[2])
         else:
             _, key_tokens = _validate_qsa_kv(
@@ -3057,6 +3061,10 @@ def contiguous_causal_gathered_qsa(
             and keys[0].shape == values[0].shape
         ):
             is_q8 = True
+            if kv_group_size is None:
+                kv_group_size = 64
+            if kv_bits is None:
+                kv_bits = 8
             key_tokens = int(keys[0].shape[2])
             kv_head_count = int(keys[0].shape[1])
         else:
