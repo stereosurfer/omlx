@@ -347,3 +347,96 @@ def test_restored_affine_cache_has_room_for_the_next_tokens(manager_factory):
         mx.zeros((1, 2, 3, 13), mx.float16), mx.zeros((1, 2, 3, 21), mx.float16)
     )
     assert _state_length(restored.keys) == capacity
+
+
+@pytest.mark.parametrize("hot", [True, False])
+def test_qsa_quantized_t1_inactive_loop_slot_roundtrips_hot_and_ssd(
+    manager_factory, caplog, hot
+):
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+    from omlx.scheduler import Scheduler
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.language import (
+        BatchQSAQuantizedKVCache,
+        QSAQuantizedKVCache,
+    )
+
+    manager = manager_factory(
+        types=["QSAQuantizedKVCache", "QSAQuantizedKVCache", "QSAQuantizedKVCache"],
+        hot=hot,
+    )
+    manager.set_expected_layer_signature(
+        ["QSAQuantizedKVCache", "QSAQuantizedKVCache", "QSAQuantizedKVCache"],
+        turboquant_kv_bits=4,
+    )
+    prefix, _ = _prefix(manager, num_layers=3)
+
+    active0 = QSAQuantizedKVCache(group_size=64, bits=4)
+    active1 = QSAQuantizedKVCache(group_size=64, bits=4)
+    for layer_cache in (active0, active1):
+        layer_cache.update_and_fetch(
+            mx.random.normal((1, 2, 4, 64)).astype(mx.bfloat16),
+            mx.random.normal((1, 2, 4, 64)).astype(mx.bfloat16),
+        )
+        layer_cache.update_indexer(
+            mx.random.normal((1, 4, 16)).astype(mx.bfloat16),
+            mx.arange(4, dtype=mx.int32)[None],
+        )
+        layer_cache._loop_passes = 1
+
+    inactive2 = QSAQuantizedKVCache(group_size=64, bits=4)
+    inactive2._loop_passes = 1
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.model_name = "affine-test"
+    sched.config = SimpleNamespace(loop_passes=None)
+    sched.model = SimpleNamespace(
+        language_model=SimpleNamespace(
+            model=SimpleNamespace(
+                loop=SimpleNamespace(core_start=1, core_end=2, num_passes=2),
+                layers=[object(), object(), object()],
+                _resolve_loop_passes=lambda cache, default: 1,
+            )
+        )
+    )
+    extracted, model_config = sched._extract_cache_states(
+        [active0, active1, inactive2]
+    )
+
+    with caplog.at_level("WARNING"):
+        table = prefix.store_cache(
+            "t1-store", list(range(4)), extracted, model_cache_config=model_config
+        )
+    assert table is not None
+    assert not any(
+        "Failed to extract block tensor slice" in rec.message
+        for rec in caplog.records
+    )
+
+    if not hot:
+        manager.close()
+    prefix.release_cache("t1-store")
+
+    hit_table, remaining = prefix.fetch_cache("t1-hit", [0, 1, 2, 3, 99])
+    assert hit_table is not None
+    assert hit_table.num_tokens == 4
+    assert remaining == [99]
+
+    restored = prefix.reconstruct_cache(hit_table)
+    assert restored is not None and len(restored) == 3
+    assert isinstance(restored[0], QSAQuantizedKVCache) and restored[0].offset == 4
+    assert isinstance(restored[1], QSAQuantizedKVCache) and restored[1].offset == 4
+    assert isinstance(restored[2], QSAQuantizedKVCache)
+    assert restored[2].offset == 0
+    assert restored[2].bits == 4
+    assert restored[2].group_size == 64
+
+    # Must merge cleanly with a fresh T=1 affine4 request on c=2.
+    fresh_inactive = QSAQuantizedKVCache(group_size=64, bits=4)
+    merged = BatchQSAQuantizedKVCache.merge([restored[2], fresh_inactive])
+    assert isinstance(merged, BatchQSAQuantizedKVCache)
+    assert merged.bits == 4
+

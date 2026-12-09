@@ -958,3 +958,29 @@ async def test_json_keepalive_close_at_first_byte_cancels_generation():
     assert await anext(stream) == " "
     await stream.aclose()
     assert task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_release_after_stream_closes_generator_and_releases_under_cancel():
+    from omlx.server import _release_after_stream
+
+    closed = asyncio.Event()
+    released = AsyncMock()
+    lease = SimpleNamespace(release=released, abort_reason=lambda: None)
+
+    async def inner_gen():
+        try:
+            yield "first"
+            await asyncio.sleep(10)
+        finally:
+            closed.set()
+
+    wrapped = _release_after_stream(inner_gen(), lease)
+    assert await anext(wrapped) == "first"
+
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await wrapped.aclose()
+
+    assert closed.is_set()
+    released.assert_awaited_once()
