@@ -219,6 +219,7 @@ def test_non_nax_portable_q8_path_keeps_bounded_chunk_and_matches():
 
     with (
         patch.object(qsa_nax, "nax_available", return_value=False),
+        patch.object(qsa_fast, "_NATIVE_QSA_MAIN_DISABLED", True),
         patch.object(qsa_fast, "_gather_dequant_q8_kv_rows", side_effect=_spy_gather),
     ):
         out_q8 = qsa_fast.contiguous_causal_gathered_qsa(

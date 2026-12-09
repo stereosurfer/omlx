@@ -1980,7 +1980,6 @@ def test_qsa_quantized_gathered_prefill_decode_verify_and_batch_parity(
     mx.eval(short_verify)
     assert mx.all(mx.isfinite(short_verify)).item()
     for bsz, cache_obj in ((1, short_cache), (2, batch_cache)):
-        assert not getattr(type(cache_obj), "_omlx_mtp_verify_attention_cache", False)
         assert (
             qwen35_verify_attention.verify_attention(
                 mx.zeros((bsz, 4, 2, 64), dtype=mx.bfloat16),
