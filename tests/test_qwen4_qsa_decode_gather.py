@@ -2030,3 +2030,89 @@ def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
     portable_out = fn(queries, q_k, q_v, iq, ik, ipos, **kw)
     mx.eval(native_out, portable_out)
     assert mx.max(mx.abs((native_out - portable_out).astype(mx.float32))).item() < 0.02
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_qwen4_qsa_quantized_compact_singleton_batch_verify_and_decode(
+    bits, monkeypatch
+):
+    """Regression test for c=2 -> c=1 drop leaving BatchQSAQuantizedKVCache as a
+    compact singleton entering _row_exact_gathered_verify and _gathered_text_decode.
+    """
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx.utils import tree_map
+    from mlx_vlm.models.qwen4_exp import language
+    from omlx import memory_monitor
+
+    monkeypatch.setattr(memory_monitor, "_QWEN4_GATHERED_MIN_QUERY_TOKENS", 2)
+    monkeypatch.setattr(language, "_GATHERED_BATCH_DISABLED", False)
+    monkeypatch.setattr(language, "_row_exact_verify_armed", lambda: True)
+
+    config = _tiny_text_config()
+    config.hidden_size = config.head_dim = config.ple_embed_dim = 64
+    config.indexer_head_dim = 16
+    config.rope_parameters = {
+        "rope_type": "default",
+        "mrope_section": [4, 2, 2],
+        "rope_theta": 10_000,
+        "partial_rotary_factor": 0.25,
+    }
+
+    mx.random.seed(77)
+    attention = language.Qwen4ExpAttention(config)
+    attention.update(tree_map(lambda w: w.astype(mx.bfloat16), attention.parameters()))
+    mx.eval(attention.parameters())
+
+    p1 = mx.random.normal((1, 15, 64)).astype(mx.bfloat16)
+    p2 = mx.random.normal((1, 11, 64)).astype(mx.bfloat16)
+    verify_win = mx.random.normal((1, 3, 64)).astype(mx.bfloat16)
+    decode_step = mx.random.normal((1, 1, 64)).astype(mx.bfloat16)
+
+    c1 = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    c2 = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    mx.eval(attention(p1, mask="causal", cache=c1))
+    mx.eval(attention(p2, mask="causal", cache=c2))
+
+    # Merge to c=2 then filter back to index 0 (longest sequence -> left_padding=[0]),
+    # reproducing the exact compact-singleton BatchQSAQuantizedKVCache transition.
+    batch_cache = language.QSAQuantizedKVCache.merge([c1.extract(0), c2.extract(0)])
+    batch_cache.filter([0])
+    assert type(batch_cache) is language.BatchQSAQuantizedKVCache
+    assert batch_cache.is_compact_singleton()
+
+    pos_verify = mx.arange(15, 18, dtype=mx.int32)[None]
+    assert attention._row_exact_gathered_verify_eligible(
+        verify_win, "causal", batch_cache, pos_verify, None, True
+    )
+    serial_ref = attention(
+        verify_win, mask="causal", cache=c1.extract(0), position_ids=pos_verify, target_verify=True
+    )
+    batch_verify_out = attention(
+        verify_win, mask="causal", cache=batch_cache, position_ids=pos_verify, target_verify=True
+    )
+    mx.eval(serial_ref, batch_verify_out)
+    assert mx.array_equal(batch_verify_out, serial_ref).item()
+
+    pos_decode = mx.array([[18]], dtype=mx.int32)
+    solo_decode_cache = c1.extract(0)
+    mx.eval(
+        attention(
+            verify_win,
+            mask="causal",
+            cache=solo_decode_cache,
+            position_ids=pos_verify,
+            target_verify=True,
+        )
+    )
+    assert attention._gathered_text_decode_eligible(
+        decode_step, None, batch_cache, pos_decode, None, False
+    )
+    solo_dec_out = attention(
+        decode_step, mask=None, cache=solo_decode_cache, position_ids=pos_decode
+    )
+    batch_dec_out = attention(
+        decode_step, mask=None, cache=batch_cache, position_ids=pos_decode
+    )
+    mx.eval(solo_dec_out, batch_dec_out)
+    assert mx.array_equal(batch_dec_out, solo_dec_out).item()
+

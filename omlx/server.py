@@ -1786,7 +1786,11 @@ async def _release_after_stream(
         async for chunk in generator:
             yield chunk
     finally:
-        await lease.release()
+        with anyio.CancelScope(shield=True):
+            try:
+                await _aclose_async_iterator(generator)
+            finally:
+                await lease.release()
 
 
 async def get_engine_for_model(

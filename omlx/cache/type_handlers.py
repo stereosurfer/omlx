@@ -1990,7 +1990,6 @@ class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
         elements: tuple[Any, ...],
         meta_state: Any | None = None,
     ) -> Any:
-        del meta_state
         try:
             from ..patches.mlx_vlm_qwen4_exp_compat import (
                 apply_mlx_vlm_qwen4_exp_compat_patch,
@@ -2005,7 +2004,16 @@ class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
         elements = tuple(elements)
         seq_len = self._validate_serialized_state(elements)
         if seq_len == 0:
-            return QSAQuantizedKVCache(group_size=64, bits=8)
+            group_size, bits = 64, 8
+            if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
+                try:
+                    parsed_gs = int(meta_state[1])
+                    parsed_bits = int(meta_state[2])
+                    if parsed_gs in (32, 64, 128) and parsed_bits in (4, 8):
+                        group_size, bits = parsed_gs, parsed_bits
+                except (TypeError, ValueError):
+                    pass
+            return QSAQuantizedKVCache(group_size=group_size, bits=bits)
         k_w, k_s, k_b, v_w, v_s, v_b, index_keys, position_ids = elements
         bits = 4 if int(k_w.shape[3]) * 8 == int(k_s.shape[3]) * 64 else 8
         cache = QSAQuantizedKVCache(group_size=64, bits=bits)

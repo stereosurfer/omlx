@@ -11320,13 +11320,28 @@ class Scheduler:
                     inactive_loop_range is not None
                     and inactive_loop_range[0] <= layer_idx < inactive_loop_range[1]
                 ):
-                    if class_name in ("QSAKVCache", "QSAQuantizedKVCache"):
+                    if class_name in (
+                        "QSAKVCache",
+                        "QSAQuantizedKVCache",
+                        "QSANVFP4KVCache",
+                        "QSANVFP4BF16KVCache",
+                        "QSAInt8FP8KVCache",
+                        "QSAFP8IndexKVCache",
+                    ):
+                        arity = (
+                            len(handler.get_state_axis_info())
+                            if handler is not None
+                            else 4
+                        )
+                        meta = (
+                            handler.serialize_meta_state(layer_cache)
+                            if handler is not None
+                            else getattr(layer_cache, "meta_state", ())
+                        )
                         extracted.append(
                             {
-                                "state": (None, None, None, None),
-                                "meta_state": getattr(
-                                    layer_cache, "meta_state", ()
-                                ),
+                                "state": (None,) * arity,
+                                "meta_state": meta,
                                 "class_name": class_name,
                                 "cache_type": cache_type_name,
                             }

@@ -4808,8 +4808,18 @@ class BlockAwarePrefixCache(CacheManager):
                             state_dict[info.name] = elem
                         layer_states.append(state_dict)
 
+                    meta_state = None
+                    if first_block_meta_states and layer_idx < len(
+                        first_block_meta_states
+                    ):
+                        meta_state = first_block_meta_states[layer_idx]
+                    elif last_block_meta_states and layer_idx < len(
+                        last_block_meta_states
+                    ):
+                        meta_state = last_block_meta_states[layer_idx]
+
                     concat_state = marker_handler.concatenate_states(layer_states)
-                    cache = marker_handler.reconstruct_cache(concat_state, None)
+                    cache = marker_handler.reconstruct_cache(concat_state, meta_state)
                     if cache is None:
                         logger.error(
                             f"Layer {layer_idx}: failed to reconstruct {marker_class}"

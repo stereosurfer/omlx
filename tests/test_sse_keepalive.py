@@ -898,3 +898,30 @@ async def test_no_empty_response_snapshot_after_output_starts(responses_route):
             with pytest.raises(asyncio.CancelledError):
                 await pending
         await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_release_after_stream_closes_generator_and_releases_under_cancel():
+    from omlx.server import _release_after_stream
+
+    closed = asyncio.Event()
+    released = AsyncMock()
+    lease = SimpleNamespace(release=released, abort_reason=lambda: None)
+
+    async def inner_gen():
+        try:
+            yield "first"
+            await asyncio.sleep(10)
+        finally:
+            closed.set()
+
+    wrapped = _release_after_stream(inner_gen(), lease)
+    assert await anext(wrapped) == "first"
+
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await wrapped.aclose()
+
+    assert closed.is_set()
+    released.assert_awaited_once()
+

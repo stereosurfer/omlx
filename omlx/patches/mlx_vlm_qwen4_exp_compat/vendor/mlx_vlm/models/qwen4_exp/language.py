@@ -4861,9 +4861,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         dense_rows = min(length, max(0, dense_rows - past_len))
         if length - dense_rows == 1:
             dense_rows -= 1  # Gathered QSA needs at least two query rows.
-        quantized_cache = isinstance(cache, QSAQuantizedKVCache) and not getattr(
-            cache, "_bf16_resident", False
-        )
+        quantized_cache = isinstance(
+            cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)
+        ) and not getattr(cache, "_bf16_resident", False)
         kv_group_size = cache.group_size if quantized_cache else None
         kv_bits = cache.bits if quantized_cache else None
 
@@ -4972,9 +4972,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             text_position_ids,
         ).transpose(0, 2, 1, 3)
 
-        quantized_cache = isinstance(cache, QSAQuantizedKVCache) and not getattr(
-            cache, "_bf16_resident", False
-        )
+        quantized_cache = isinstance(
+            cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)
+        ) and not getattr(cache, "_bf16_resident", False)
         output = contiguous_causal_gathered_qsa_decode(
             queries,
             keys,
@@ -5080,9 +5080,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 index_queries, bank, self.indexer.head_dim
             )
 
-        quantized_cache = isinstance(cache, QSAQuantizedKVCache) and not getattr(
-            cache, "_bf16_resident", False
-        )
+        quantized_cache = isinstance(
+            cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)
+        ) and not getattr(cache, "_bf16_resident", False)
         kv_group_size = cache.group_size if quantized_cache else None
         kv_bits = cache.bits if quantized_cache else None
         outputs = []

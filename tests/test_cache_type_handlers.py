@@ -1361,3 +1361,98 @@ def test_chunked_cache_restore_preserves_absolute_position_and_next_update(modul
     assert all(mx.array_equal(a, b) for a, b in zip(actual, expected))
     restored.maybe_trim_front()
     assert (restored.offset, restored.start_position) == (7, 3)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_qwen4_qsa_quantized_empty_restore_preserves_bits_and_merges(bits):
+    pytest.importorskip("mlx.core")
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.language import (
+        BatchQSAQuantizedKVCache,
+        QSAQuantizedKVCache,
+    )
+
+    empty_inactive = QSAQuantizedKVCache(group_size=64, bits=bits)
+    handler = CacheTypeRegistry.get_handler_for_object(empty_inactive)
+    elements = handler.serialize_state(empty_inactive)
+    meta_state = handler.serialize_meta_state(empty_inactive)
+    restored = handler.deserialize_state(elements, meta_state)
+
+    assert isinstance(restored, QSAQuantizedKVCache)
+    assert restored.group_size == 64
+    assert restored.bits == bits
+
+    fresh = QSAQuantizedKVCache(group_size=64, bits=bits)
+    merged = BatchQSAQuantizedKVCache.merge([restored, fresh])
+    assert isinstance(merged, BatchQSAQuantizedKVCache)
+    assert merged.bits == bits
+
+
+@pytest.mark.parametrize(
+    "cache_cls_name",
+    [
+        "QSAQuantizedKVCache",
+        "QSANVFP4KVCache",
+        "QSANVFP4BF16KVCache",
+        "QSAInt8FP8KVCache",
+        "QSAFP8IndexKVCache",
+        "QSAKVCache",
+    ],
+)
+def test_scheduler_extract_inactive_loop_qsa_slots_match_handler_arity(
+    cache_cls_name,
+):
+    pytest.importorskip("mlx.core")
+    from types import SimpleNamespace
+
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+    from omlx.scheduler import Scheduler
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language
+
+    cache_cls = getattr(language, cache_cls_name)
+    kwargs = (
+        {"group_size": 64, "bits": 4}
+        if cache_cls_name == "QSAQuantizedKVCache"
+        else {}
+    )
+    active = cache_cls(**kwargs)
+    inactive = cache_cls(**kwargs)
+    active._loop_passes = 1
+    inactive._loop_passes = 1
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.model_name = "qwen4-loop-test"
+    sched.config = SimpleNamespace(loop_passes=None)
+    sched.model = SimpleNamespace(
+        language_model=SimpleNamespace(
+            model=SimpleNamespace(
+                loop=SimpleNamespace(core_start=1, core_end=2, num_passes=2),
+                layers=[object(), object(), object()],
+                _resolve_loop_passes=lambda cache, default: 1,
+            )
+        )
+    )
+
+    extracted, _ = sched._extract_cache_states([active, active, inactive])
+    assert len(extracted) == 3
+    inactive_entry = extracted[2]
+    handler = CacheTypeRegistry.get_handler_by_class_name(cache_cls_name)
+    assert len(inactive_entry["state"]) == len(handler.get_state_axis_info())
+    assert all(elem is None for elem in inactive_entry["state"])
+    assert handler._validate_serialized_state(inactive_entry["state"]) == 0
+    restored = handler.reconstruct_cache(
+        {"states": inactive_entry["state"]}, inactive_entry["meta_state"]
+    )
+    assert type(restored).__name__ == cache_cls_name
+    if cache_cls_name == "QSAQuantizedKVCache":
+        assert restored.bits == 4
+        assert restored.group_size == 64
+
