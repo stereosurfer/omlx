@@ -317,6 +317,15 @@ def _clone_mtp_cache(cache: List[Any]) -> List[Any]:
                 setattr(clone, attr, value + 0)
             elif isinstance(value, list):
                 setattr(clone, attr, list(value))
+            elif isinstance(value, tuple):
+                setattr(
+                    clone,
+                    attr,
+                    tuple(
+                        item + 0 if isinstance(item, mx.array) else item
+                        for item in value
+                    ),
+                )
         return clone
 
     return [clone_one(entry) for entry in cache]
@@ -345,33 +354,62 @@ def _token_offset(entry: Any) -> int | None:
     return _read_offset(entry)
 
 
-def _cache_at_offset(cache: List[Any], target: int) -> Optional[List[Any]]:
+def _cache_at_offset(cache: list[Any], target: int) -> list[Any] | None:
     """Return a detached, exactly trimmed MTP cache or fail closed."""
     if target < 0 or not cache:
         return None
-    cloned = _clone_mtp_cache(cache)
+    cloned: list[Any] = []
     saw_offset = False
-    for entry in _flat_cache_entries(cloned):
+
+    def trim_or_clone_leaf(entry: Any) -> tuple[Any | None, bool, bool]:
+        if entry is None:
+            return None, False, True
         if (
             hasattr(entry, "ratio")
             and hasattr(entry, "remainder")
             and not _pooled(entry)
         ):
             # Batched/unknown pooled layout: no token position.
-            return None
+            return None, False, False
         current = _token_offset(entry)
         if current is None:
-            continue
-        saw_offset = True
+            return _clone_mtp_cache([entry])[0], False, True
         if current < target:
-            return None
+            return None, True, False
+        clone_prefix = getattr(entry, "_omlx_clone_prefix", None)
+        if callable(clone_prefix):
+            pref = clone_prefix(target)
+            if pref is not None:
+                if _token_offset(pref) != target:
+                    return None, True, False
+                return pref, True, True
+        detached = _clone_mtp_cache([entry])[0]
         extra = current - target
         if extra:
-            trim = getattr(entry, "trim", None)
+            trim = getattr(detached, "trim", None)
             if not callable(trim) or int(trim(extra)) != extra:
+                return None, True, False
+        if _token_offset(detached) != target:
+            return None, True, False
+        return detached, True, True
+
+    for entry in cache:
+        subs = getattr(entry, "caches", None)
+        if subs is not None:
+            cloned_subs = []
+            for sub in subs:
+                c_sub, sub_saw, ok = trim_or_clone_leaf(sub)
+                if not ok:
+                    return None
+                saw_offset = saw_offset or sub_saw
+                cloned_subs.append(c_sub)
+            cloned.append(type(entry)(*cloned_subs))
+        else:
+            c_entry, leaf_saw, ok = trim_or_clone_leaf(entry)
+            if not ok:
                 return None
-        if _token_offset(entry) != target:
-            return None
+            saw_offset = saw_offset or leaf_saw
+            cloned.append(c_entry)
     return cloned if saw_offset else None
 
 
@@ -386,6 +424,8 @@ def _snapshot_arrays(snapshot: _MtpPrefixSnapshot) -> list[Any]:
         for value in vars(entry).values():
             if isinstance(value, mx.array):
                 arrays.append(value)
+            elif isinstance(value, tuple):
+                arrays.extend(item for item in value if isinstance(item, mx.array))
     return arrays
 
 

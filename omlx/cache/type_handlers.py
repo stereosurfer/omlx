@@ -1864,6 +1864,31 @@ class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
             CacheStateAxisInfo("index_position_ids", 2, True),
         )
 
+    def _get_meta_state_keys(self) -> tuple[str, ...]:
+        return ("offset", "group_size", "bits")
+
+    def serialize_meta_state(self, cache_obj: Any) -> tuple[str, str, str]:
+        return (
+            str(int(getattr(cache_obj, "offset", 0))),
+            str(int(cache_obj.group_size)),
+            str(int(cache_obj.bits)),
+        )
+
+    @staticmethod
+    def _parse_quant_meta(meta_state: Any) -> tuple[int, int]:
+        if not isinstance(meta_state, (list, tuple)) or len(meta_state) < 3:
+            raise ValueError(
+                "QSAQuantizedKVCache requires (offset, group_size, bits) meta_state"
+            )
+        group_size = int(meta_state[1])
+        bits = int(meta_state[2])
+        if group_size <= 0 or bits not in (2, 4, 8):
+            raise ValueError(
+                "QSAQuantizedKVCache invalid quantization config: "
+                f"group_size={group_size}, bits={bits}"
+            )
+        return group_size, bits
+
     @staticmethod
     def _validate_serialized_state(elements: tuple[Any, ...]) -> int:
         if len(elements) != 8:
@@ -1973,6 +1998,7 @@ class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
             },
             "states": elements,
             "offset": getattr(cache_obj, "offset", 0),
+            "meta_state": self.serialize_meta_state(cache_obj),
             "cache_type": self.cache_type.value,
         }
 
@@ -2003,20 +2029,26 @@ class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
 
         elements = tuple(elements)
         seq_len = self._validate_serialized_state(elements)
+        has_meta = meta_state is not None and meta_state != ()
+        parsed_meta = self._parse_quant_meta(meta_state) if has_meta else None
         if seq_len == 0:
-            group_size, bits = 64, 8
-            if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
-                try:
-                    parsed_gs = int(meta_state[1])
-                    parsed_bits = int(meta_state[2])
-                    if parsed_gs in (32, 64, 128) and parsed_bits in (4, 8):
-                        group_size, bits = parsed_gs, parsed_bits
-                except (TypeError, ValueError):
-                    pass
+            group_size, bits = parsed_meta if parsed_meta is not None else (64, 8)
             return QSAQuantizedKVCache(group_size=group_size, bits=bits)
         k_w, k_s, k_b, v_w, v_s, v_b, index_keys, position_ids = elements
-        bits = 4 if int(k_w.shape[3]) * 8 == int(k_s.shape[3]) * 64 else 8
-        cache = QSAQuantizedKVCache(group_size=64, bits=bits)
+        if parsed_meta is not None:
+            group_size, bits = parsed_meta
+            if (
+                int(k_w.shape[3]) * 32 != int(k_s.shape[3]) * group_size * bits
+                or int(v_w.shape[3]) * 32 != int(v_s.shape[3]) * group_size * bits
+            ):
+                raise ValueError(
+                    "Serialized QSA quantized tensor width disagrees with "
+                    f"group_size={group_size}, bits={bits}: {(k_w.shape, k_s.shape, v_w.shape, v_s.shape)}"
+                )
+        else:
+            group_size = 64
+            bits = 4 if int(k_w.shape[3]) * 8 == int(k_s.shape[3]) * 64 else 8
+        cache = QSAQuantizedKVCache(group_size=group_size, bits=bits)
         cache.state = (
             (k_w, k_s, k_b),
             (v_w, v_s, v_b),
@@ -2153,6 +2185,16 @@ class Qwen4BatchQSAQuantizedKVCacheHandler(CacheTypeHandler):
             CacheStateAxisInfo("index_position_ids", 2, False),
         )
 
+    def _get_meta_state_keys(self) -> tuple[str, ...]:
+        return ("_idx", "group_size", "bits")
+
+    def serialize_meta_state(self, cache_obj: Any) -> tuple[str, str, str]:
+        return (
+            str(int(getattr(cache_obj.kv_cache, "_idx", 0))),
+            str(int(cache_obj.group_size)),
+            str(int(cache_obj.bits)),
+        )
+
     def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
         kv_state, index_keys, position_ids = cache_obj.state
         keys, values, offset, left_padding = kv_state
@@ -2179,6 +2221,7 @@ class Qwen4BatchQSAQuantizedKVCacheHandler(CacheTypeHandler):
                 for info, value in zip(self.get_state_axis_info(), elements)
             },
             "states": elements,
+            "meta_state": self.serialize_meta_state(cache_obj),
             "is_full_state": True,
             "cache_type": self.cache_type.value,
         }
@@ -2204,7 +2247,12 @@ class Qwen4BatchQSAQuantizedKVCacheHandler(CacheTypeHandler):
         elements: tuple[Any, ...],
         meta_state: Any | None = None,
     ) -> Any:
-        del meta_state
+        has_meta = meta_state is not None and meta_state != ()
+        parsed_meta = (
+            Qwen4QSAQuantizedKVCacheHandler._parse_quant_meta(meta_state)
+            if has_meta
+            else None
+        )
         try:
             from ..patches.mlx_vlm_qwen4_exp_compat import (
                 apply_mlx_vlm_qwen4_exp_compat_patch,
@@ -2230,16 +2278,34 @@ class Qwen4BatchQSAQuantizedKVCacheHandler(CacheTypeHandler):
             position_ids,
         ) = padded[:10]
         left_padding_arg = left_padding if left_padding is not None else [0]
-        bits = (
-            4
-            if (
-                k_w is not None
-                and k_s is not None
-                and int(k_w.shape[3]) * 8 == int(k_s.shape[3]) * 64
+        if parsed_meta is not None:
+            group_size, bits = parsed_meta
+            if k_w is not None and k_s is not None and (
+                int(k_w.shape[3]) * 32 != int(k_s.shape[3]) * group_size * bits
+                or (
+                    v_w is not None
+                    and v_s is not None
+                    and int(v_w.shape[3]) * 32 != int(v_s.shape[3]) * group_size * bits
+                )
+            ):
+                raise ValueError(
+                    "Serialized BatchQSA quantized tensor width disagrees with "
+                    f"group_size={group_size}, bits={bits}"
+                )
+        else:
+            group_size = 64
+            bits = (
+                4
+                if (
+                    k_w is not None
+                    and k_s is not None
+                    and int(k_w.shape[3]) * 8 == int(k_s.shape[3]) * 64
+                )
+                else 8
             )
-            else 8
+        cache = BatchQSAQuantizedKVCache(
+            left_padding_arg, group_size=group_size, bits=bits
         )
-        cache = BatchQSAQuantizedKVCache(left_padding_arg, group_size=64, bits=bits)
         keys = None if k_w is None else (k_w, k_s, k_b)
         values = None if v_w is None else (v_w, v_s, v_b)
         cache.state = (
