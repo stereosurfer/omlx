@@ -18,6 +18,7 @@ import hashlib
 import importlib
 import inspect
 import logging
+import math
 import threading
 import time
 from array import array
@@ -2369,6 +2370,8 @@ def displaced_prompt_tail_end(
     block_size: int,
     snapshots: Container[int],
     min_tokens: int | None = None,
+    *,
+    slice_stride: int = 1,
 ) -> int:
     """Return a prompt's off-grid tail position when the main store passed it.
 
@@ -2386,6 +2389,8 @@ def displaced_prompt_tail_end(
         return 0
     gen_start = getattr(request, "generation_prompt_start", 0) or 0
     prompt_end = gen_start if 0 < gen_start < prompt_len else prompt_len - 1
+    if slice_stride > 1:
+        prompt_end = (prompt_end // slice_stride) * slice_stride
     if (
         prompt_end <= 0
         or prompt_end >= stored_tokens
@@ -2730,6 +2735,7 @@ class Scheduler:
         self._turboquant_kv_bits: float | None = None
         self._turboquant_kv_scheme = "turboquant"
         self._turboquant_skip_last: bool = True
+        self._cached_slice_stride: int | None = None
         # Memoized MLA-architecture detection (see _model_uses_mla / #1613).
         self._mla_model: bool | None = None
         self._mla_latent_model: bool | None = None
@@ -3480,6 +3486,7 @@ class Scheduler:
                 self.config.paged_cache_block_size,
                 snapshots,
                 min_tokens=self._JUNCTION_MIN_TOKENS,
+                slice_stride=self._cache_slice_stride(),
             )
             if displaced_end > 0 and displaced_end != system_end:
                 ek, ek_start, ek_ranges = self._prefix_cache_key_args(request)
@@ -9101,6 +9108,54 @@ class Scheduler:
             ),
         )
 
+    _NATIVE_NVFP4_QSA_CACHE_TYPES = frozenset(
+        {"QSANVFP4KVCache", "QSANVFP4BF16KVCache"}
+    )
+
+    @classmethod
+    def _is_native_nvfp4_qsa_layout(cls, scheme: str | None, inferred: Any) -> bool:
+        """Return True when nvfp4 runs via Qwen4 native QSA cache types."""
+        if scheme != "nvfp4" or not isinstance(inferred, tuple) or not inferred:
+            return False
+        layer_types = inferred[0] or ()
+        return any(t in cls._NATIVE_NVFP4_QSA_CACHE_TYPES for t in layer_types)
+
+    def _cache_slice_stride(self) -> int:
+        """Return the LCM slice alignment stride required by sliceable KV caches."""
+        cached = getattr(self, "_cached_slice_stride", None)
+        if cached is not None:
+            return cached
+        manager = getattr(self, "paged_ssd_cache_manager", None)
+        layer_types = getattr(manager, "_expected_layer_cache_types", None)
+        if not layer_types:
+            infer = getattr(self, "_infer_live_layer_cache_types", None)
+            if callable(infer):
+                try:
+                    inferred = infer()
+                    if isinstance(inferred, tuple) and inferred:
+                        layer_types = inferred[0]
+                except Exception:
+                    layer_types = None
+        stride = 1
+        if layer_types and HAS_CACHE_TYPE_HANDLERS and CacheTypeRegistry is not None:
+            for cls_name in dict.fromkeys(layer_types):
+                try:
+                    handler = CacheTypeRegistry.get_handler_by_class_name(cls_name)
+                except Exception:
+                    continue
+                if not handler.supports_block_slicing:
+                    continue
+                for info in handler.get_state_axis_info():
+                    seq_stride = getattr(info, "sequence_stride", 1)
+                    if (
+                        info.sliceable
+                        and info.sequence_axis is not None
+                        and seq_stride > 1
+                    ):
+                        stride = math.lcm(stride, seq_stride)
+            self._cached_slice_stride = stride
+        return stride
+
     def _resolve_generation_prompt_start(self, request: "Request") -> None:
         """Locate the generation prompt; accept it only if its tokens end the prompt."""
         suffix = getattr(request, "generation_prompt_text", None)
@@ -9116,8 +9171,15 @@ class Scheduler:
             request.generation_prompt_start = len(token_ids) - n
 
     def _resolve_system_prefix_end(self, request: "Request") -> None:
-        """Locate where the shared system prefix ends; keep it only off the grid."""
-        end = system_prefix_end(request, self.config.paged_cache_block_size)
+        """Locate where the shared system prefix ends; keep it off the grid."""
+        block_size = self.config.paged_cache_block_size
+        end = system_prefix_end(request, block_size)
+        if end:
+            stride = self._cache_slice_stride()
+            if stride > 1:
+                end = (end // stride) * stride
+                if end <= 0 or (block_size > 0 and end % block_size == 0):
+                    end = 0
         if end:
             request.system_prefix_end = end
 
@@ -9143,6 +9205,15 @@ class Scheduler:
         branch = junction_end(
             request, lookup.get("common_prefix_tokens", 0), block_size
         )
+        if branch:
+            stride = self._cache_slice_stride()
+            if stride > 1:
+                branch = (branch // stride) * stride
+                if (
+                    branch - (request.cached_tokens or 0) < self._JUNCTION_MIN_TOKENS
+                    or branch % block_size == 0
+                ):
+                    branch = 0
         if not branch:
             return
         request.junction_end = branch
@@ -9175,18 +9246,45 @@ class Scheduler:
 
         The tail ends at the generation prompt when it lies inside the prefill,
         at the prefill end for raw prompts, and nowhere once the marker is cached.
+        When a sliceable cache requires stride-aligned boundaries (e.g. QSA
+        FP8 compressed indexers require stride-4), align off-grid tail targets
+        down to that stride so tail capture and slicing share one exact grid.
         """
         if not boundary_enabled:
             return None, False
         gen_start = getattr(request, "generation_prompt_start", 0) or 0
         prefill_end = base_size + n_tokens - 1
+        stride = self._cache_slice_stride()
+        if stride <= 1:
+            if gen_start <= 0 or gen_start == prefill_end:
+                return None, True
+            if base_size < gen_start < prefill_end:
+                if gen_start < self._minimum_prefill_prefix(request):
+                    return None, False
+                return gen_start, False
+            return None, False
+
         if gen_start <= 0 or gen_start == prefill_end:
+            raw_target = prefill_end
+        elif base_size < gen_start < prefill_end:
+            raw_target = gen_start
+        else:
+            return None, False
+
+        aligned = (raw_target // stride) * stride
+        block_size = (
+            getattr(getattr(self, "config", None), "paged_cache_block_size", 0) or 0
+        )
+        if (
+            aligned <= base_size
+            or aligned <= 0
+            or (block_size > 0 and aligned % block_size == 0)
+            or aligned < self._minimum_prefill_prefix(request)
+        ):
+            return None, False
+        if aligned == prefill_end:
             return None, True
-        if base_size < gen_start < prefill_end:
-            if gen_start < self._minimum_prefill_prefix(request):
-                return None, False
-            return gen_start, False
-        return None, False
+        return aligned, False
 
     def _prefill_system_stop(
         self,
@@ -9218,6 +9316,9 @@ class Scheduler:
         """Capture the prefill state off the block grid as a tail snapshot."""
         block_size = self.config.paged_cache_block_size
         if block_size <= 0 or total_tokens <= 0 or total_tokens % block_size == 0:
+            return
+        stride = self._cache_slice_stride()
+        if stride > 1 and total_tokens % stride != 0:
             return
         if total_tokens < self._minimum_prefill_prefix(request):
             return
@@ -18117,7 +18218,7 @@ class Scheduler:
         last_kv_idx = kv_indices[-1] if skip_last else -1
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
         if scheme == "nvfp4":
-            return layer_cache_types
+            return layer_cache_types, None, cachelist_subtypes
         packed_type = {
             "affine4": "Affine4KVCache",
             "affine8": "Affine8KVCache",
@@ -18142,6 +18243,7 @@ class Scheduler:
 
     def refresh_ssd_layer_signature(self) -> list[str] | None:
         """Set the SSD manager's live layer signature before prefix lookup."""
+        self._cached_slice_stride = None
         manager = self.paged_ssd_cache_manager
         if manager is None:
             return None
