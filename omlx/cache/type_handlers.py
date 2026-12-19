@@ -2223,6 +2223,64 @@ class Qwen4BatchQSAQuantizedKVCacheHandler(Qwen4BatchQSAKVCacheHandler):
 
 
 
+def _validate_nvfp4_kv_tensors(
+    k_w: Any, k_s: Any, v_w: Any, v_s: Any, label: str
+) -> tuple[int, int]:
+    """Validate 4-tuple NVFP4 (g16, E2M1 + E4M3FN) KV tensors; return (B, S)."""
+    tensors = (k_w, k_s, v_w, v_s)
+    shapes = tuple(getattr(t, "shape", None) for t in tensors)
+    if any(s is None or len(s) != 4 for s in shapes):
+        raise ValueError(f"{label} NVFP4 KV tensors must be 4-D, got {shapes}")
+    if HAS_MLX:
+        if k_w.dtype != mx.uint32 or v_w.dtype != mx.uint32:
+            raise ValueError(
+                f"{label} NVFP4 weights must be uint32, got {k_w.dtype}, {v_w.dtype}"
+            )
+        if k_s.dtype != mx.uint8 or v_s.dtype != mx.uint8:
+            raise ValueError(
+                f"{label} NVFP4 scales must be uint8 (E4M3FN), got {k_s.dtype}, {v_s.dtype}"
+            )
+    # 8 nibbles per uint32, 16 dims per scale -> packed_dim * 8 == scale_dim * 16.
+    if (
+        int(shapes[0][3]) * 8 != int(shapes[1][3]) * 16
+        or shapes[0] != shapes[2]
+        or shapes[1] != shapes[3]
+    ):
+        raise ValueError(
+            f"{label} NVFP4 KV shapes must match g16 4-bit layout, got {shapes}"
+        )
+    batch_sizes = {int(s[0]) for s in shapes}
+    lengths = {int(s[2]) for s in shapes}
+    if len(batch_sizes) != 1 or len(lengths) != 1:
+        raise ValueError(
+            f"{label} NVFP4 KV tensors must share batch and seq len, got {shapes}"
+        )
+    return int(shapes[0][0]), int(shapes[0][2])
+
+
+def _validate_fp8_compressed_indexer(
+    compressed: Any, expected_batch: int, expected_seq_len: int, label: str
+) -> None:
+    shape = getattr(compressed, "shape", None)
+    if shape is None or len(shape) != 3:
+        raise ValueError(
+            f"{label} compressed_index_keys must be 3-D [B, blocks, D], got {shape}"
+        )
+    if HAS_MLX and compressed.dtype != mx.uint8:
+        raise ValueError(
+            f"{label} compressed_index_keys must be uint8 (FP8 E4M3FN), got {compressed.dtype}"
+        )
+    if int(shape[0]) != expected_batch:
+        raise ValueError(
+            f"{label} compressed_index_keys batch mismatch: {shape[0]} vs {expected_batch}"
+        )
+    if expected_seq_len % 4 != 0 or int(shape[1]) * 4 != expected_seq_len:
+        raise ValueError(
+            f"{label} compressed_index_keys block count {shape[1]} must match "
+            f"seq_len // 4 for seq_len={expected_seq_len}"
+        )
+
+
 class Qwen4QSANVFP4KVCacheHandler(Qwen4QSAKVCacheHandler):
     """Store Qwen4 NVFP4 QAT QSA caches as 5 packed tensors (no raw indexer history)."""
 

@@ -805,7 +805,7 @@ def test_qwen4_qsa_quantized_handler_8_tensor_roundtrip_and_signature():
     s0 = handler.slice_state(extracted, 0, 8)
     s1 = handler.slice_state(extracted, 8, 16)
     merged = handler.concatenate_states([s0, s1])
-    restored = handler.reconstruct_cache(merged, None)
+    restored = handler.reconstruct_cache(merged, extracted["meta_state"])
 
     assert isinstance(restored, QSAQuantizedKVCache)
     assert restored.offset == seq
@@ -827,7 +827,7 @@ def test_qwen4_qsa_quantized_handler_8_tensor_roundtrip_and_signature():
     assert batch_handler.cache_type == CacheType.QWEN4_BATCH_QSA_QUANTIZED_KVCACHE
     bcache = cache.to_batch([0])
     bstate = batch_handler.extract_state(bcache)
-    brestored = batch_handler.reconstruct_cache(bstate, None)
+    brestored = batch_handler.reconstruct_cache(bstate, bstate["meta_state"])
     assert isinstance(brestored, BatchQSAQuantizedKVCache)
     assert brestored.size() == seq
 
