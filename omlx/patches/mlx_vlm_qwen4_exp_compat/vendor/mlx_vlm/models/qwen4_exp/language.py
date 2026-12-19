@@ -7280,7 +7280,7 @@ class Qwen4ExpModel(nn.Module):
                 kv.keys is not None
                 or c.index_keys is not None
                 or c._pooled_bank is not None
-                or c._qsa_tail is not None
+                or c.ragged_tails() is not None
                 or int(kv._idx) != 0
             ):
                 c.kv_cache = BatchQuantizedKVCache(
@@ -7290,8 +7290,6 @@ class Qwen4ExpModel(nn.Module):
                 c.index_position_ids = None
                 c.index_offset = 0
                 c._pooled_bank = None
-                c._qsa_tail = None
-                c._qsa_tail_ok = False
                 c._index_capacity_managed = False
             return
         if isinstance(c, BatchQSAKVCache):
@@ -7300,7 +7298,7 @@ class Qwen4ExpModel(nn.Module):
                 kv.keys is not None
                 or c.index_keys is not None
                 or c._pooled_bank is not None
-                or c._qsa_tail is not None
+                or c.ragged_tails() is not None
                 or int(kv._idx) != 0
             ):
                 c.kv_cache = BatchKVCache([0] * batch_size)
@@ -7308,8 +7306,6 @@ class Qwen4ExpModel(nn.Module):
                 c.index_position_ids = None
                 c.index_offset = 0
                 c._pooled_bank = None
-                c._qsa_tail = None
-                c._qsa_tail_ok = False
                 c._index_capacity_managed = False
             return
         if isinstance(c, (QSAQuantizedKVCache, QSAKVCache)):

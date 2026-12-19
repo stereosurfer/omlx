@@ -6609,11 +6609,12 @@ class Scheduler:
         if drafter is None or not _can_reuse_drafter_context(request):
             return
         if cached > max(len(request.prompt_token_ids) - drafter.window, 0):
+            loop_tag = getattr(self, "_dflash_loop_passes_tag", None)
             drafter.prepare_request(
                 request.request_id,
                 request.prompt_token_ids,
                 cached,
-                loop_passes=self._dflash_loop_passes_tag(request),
+                loop_passes=loop_tag(request) if callable(loop_tag) else None,
             )
 
     def _dflash_seed_prefill(
@@ -17163,7 +17164,9 @@ class Scheduler:
 
     def _store_for_memory_requeue(self, request: "Request") -> int:
         """Write a live request's KV to the paged SSD cache; returns tokens kept."""
-        if request.bypass_prefix_cache:
+        if getattr(request, "bypass_prefix_cache", False) or getattr(
+            request, "skip_cache_store", False
+        ):
             return 0
         request_id = request.request_id
         state = self._prefill_states.get(request_id)
