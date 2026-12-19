@@ -5495,11 +5495,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     mask=None,
                 ).transpose(0, 2, 1, 3)
             else:
+                sdpa_cache = None if getattr(cache, "_bf16_resident", False) else cache
                 output = q35_language.scaled_dot_product_attention(
                     row_queries,
                     row_keys,
                     row_values,
-                    cache=cache,
+                    cache=sdpa_cache,
                     scale=self.scale,
                     mask=None,
                 ).transpose(0, 2, 1, 3)
@@ -5971,11 +5972,14 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     row_queries, row_keys, row_values, row_mask, self.scale
                 )
                 if row_out is None:
+                    sdpa_cache = (
+                        None if getattr(cache, "_bf16_resident", False) else cache
+                    )
                     row_out = q35_language.scaled_dot_product_attention(
                         row_queries,
                         row_keys,
                         row_values,
-                        cache=cache,
+                        cache=sdpa_cache,
                         scale=self.scale,
                         mask=row_mask,
                     )
@@ -6915,8 +6919,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         else:
             output = masked_decode_sdpa(queries, keys, values, qsa_mask, self.scale)
             if output is None:
+                sdpa_cache = None if getattr(cache, "_bf16_resident", False) else cache
                 output = q35_language.scaled_dot_product_attention(
-                    queries, keys, values, cache=cache, scale=self.scale, mask=qsa_mask
+                    queries, keys, values, cache=sdpa_cache, scale=self.scale, mask=qsa_mask
                 )
             output = output.transpose(0, 2, 1, 3).reshape(1, rows, -1) * gate.reshape(
                 1, rows, -1

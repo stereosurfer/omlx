@@ -25,10 +25,14 @@ from omlx.scheduler import Scheduler
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 
+from mlx_vlm.models.qwen4_exp import config as q4_config
+from mlx_vlm.models.qwen4_exp import language as q4_language
 from mlx_vlm.models.qwen4_exp import qsa_nax
 from mlx_vlm.models.qwen4_exp.language import (
     LanguageModel,
     QSANVFP4KVCache,
+    QSAQuantizedKVCache,
+    Qwen4ExpAttention,
     configure_qsa_kv_runtime,
     get_qsa_kv_runtime,
 )
@@ -241,3 +245,77 @@ def test_nvfp4_qpg4_vs_qpg1_numerical_parity(monkeypatch, gqa, lq):
     assert mx.all(mx.isfinite(out4)).item()
     max_diff = mx.max(mx.abs(out1.astype(mx.float32) - out4.astype(mx.float32))).item()
     assert max_diff <= 1e-2, f"QPG=4 vs QPG=1 max_diff={max_diff} (gqa={gqa}, lq={lq})"
+
+
+def test_row_exact_gathered_verify_bf16_resident_nvfp4_cache(monkeypatch):
+    mx.random.seed(729)
+    cfg = q4_config.TextConfig(
+        model_type="qwen4_moe",
+        hidden_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        linear_conv_kernel_dim=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=256,
+        moe_intermediate_size=256,
+        rms_norm_eps=1e-6,
+        vocab_size=1024,
+        num_key_value_heads=2,
+        max_position_embeddings=262144,
+        head_dim=256,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        indexer_budget=2048,
+        layer_types=["linear_attention", "full_attention"],
+        ple_layer_ids=[],
+    )
+    attn = Qwen4ExpAttention(cfg)
+    mx.eval(attn.parameters())
+
+    # Prefill well below the 2048 token_budget so NVFP4 lazy promotion keeps _bf16_resident=True.
+    prompt_len = 160
+    x_prefill = (mx.random.normal((1, prompt_len, 512)) * 0.1).astype(mx.bfloat16)
+    x_ver = (mx.random.normal((1, 4, 512)) * 0.1).astype(mx.bfloat16)
+
+    cache_ver = QSAQuantizedKVCache(mode="nvfp4")
+    cache_ref = QSAQuantizedKVCache(mode="nvfp4")
+    assert getattr(cache_ver, "_bf16_resident", False) is True
+    assert getattr(cache_ref, "_bf16_resident", False) is True
+
+    mx.eval(attn(x_prefill, mask="causal", cache=cache_ver))
+    mx.eval(attn(x_prefill, mask="causal", cache=cache_ref))
+    assert getattr(cache_ver, "_bf16_resident", False) is True
+    assert cache_ver.offset == prompt_len
+
+    # Serial single-token decode reference.
+    ref_outs = []
+    for i in range(4):
+        out_i = attn(x_ver[:, i : i + 1], mask=None, cache=cache_ref)
+        mx.eval(out_i)
+        ref_outs.append(out_i)
+    ref = mx.concatenate(ref_outs, axis=1)
+
+    # Row-exact gathered verify with _row_exact_verify_armed=True must not crash in quantized_matmul.
+    monkeypatch.setattr(q4_language, "_row_exact_verify_armed", lambda: True)
+    pos_ids = mx.arange(prompt_len, prompt_len + 4, dtype=mx.int32)[None, :]
+    out_ver = attn(
+        x_ver,
+        mask="causal",
+        cache=cache_ver,
+        position_ids=pos_ids,
+        target_verify=True,
+    )
+    mx.eval(out_ver, ref)
+
+    assert out_ver.shape == ref.shape
+    assert bool(mx.all(mx.isfinite(out_ver)).item())
+    max_abs = float(mx.max(mx.abs(out_ver.astype(mx.float32) - ref.astype(mx.float32))).item())
+    assert max_abs < 1e-2, f"_bf16_resident row-exact verify vs serial decode max_abs={max_abs}"
+
