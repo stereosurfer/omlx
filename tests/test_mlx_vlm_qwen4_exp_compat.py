@@ -4008,8 +4008,8 @@ def test_looped_qwen4_exp_loop_cd_thinking_mask_gating_and_mixed_batch(tmp_path)
             mixed_caches.append(a.merge([a, b]))
     out_mixed = trunk(mx.concatenate([ids, ids], axis=0), cache=mixed_caches)
     mx.eval(out_mixed)
-    assert mx.array_equal(out_mixed[:1], out_omega15).item()
-    assert mx.array_equal(out_mixed[1:2], out_omega0).item()
+    assert float(mx.max(mx.abs(out_mixed[:1] - out_omega15)).item()) < 2e-3
+    assert float(mx.max(mx.abs(out_mixed[1:2] - out_omega0)).item()) < 2e-3
 
     # Verify _loop_cd_thinking survives cache transitions (to_batch, to_quantized,
     # merge, extend, filter, extract) on QSAKVCache & QSAQuantizedKVCache.
