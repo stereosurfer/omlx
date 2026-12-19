@@ -316,13 +316,24 @@ def _clone_mtp_cache(cache: List[Any], target: int) -> List[Any]:
             return type(entry)(*[clone_one(sub) for sub in subs])
         clone_prefix = getattr(entry, "_omlx_clone_prefix", None)
         if clone_prefix is not None and 0 < target <= entry.offset:
-            return clone_prefix(target)
+            cloned_prefix = clone_prefix(target)
+            if cloned_prefix is not None:
+                return cloned_prefix
         clone = copy.copy(entry)
         for attr, value in vars(entry).items():
             if isinstance(value, mx.array):
                 setattr(clone, attr, value + 0)
             elif isinstance(value, list):
                 setattr(clone, attr, list(value))
+            elif isinstance(value, tuple):
+                setattr(
+                    clone,
+                    attr,
+                    tuple(
+                        item + 0 if isinstance(item, mx.array) else item
+                        for item in value
+                    ),
+                )
         return clone
 
     return [clone_one(entry) for entry in cache]
