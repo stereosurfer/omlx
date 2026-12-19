@@ -215,6 +215,25 @@ def get_qsa_kv_runtime() -> tuple[str | None, str]:
     return _QSA_KV_DTYPE_RUNTIME, _QSA_INDEXER_KV_DTYPE_RUNTIME
 
 
+def _broadcast_text_mrope_position_ids(
+    position_ids: Optional[mx.array],
+    length: int,
+) -> bool:
+    """True for missing/2-D text ids, or 3-D mRoPE that is a text broadcast."""
+    if position_ids is None:
+        return True
+    if not isinstance(position_ids, mx.array):
+        return False
+    if position_ids.ndim == 2:
+        return tuple(position_ids.shape) == (1, length)
+    if position_ids.ndim != 3 or tuple(position_ids.shape) != (3, 1, length):
+        return False
+    return bool(
+        mx.array_equal(position_ids[0], position_ids[1]).item()
+        and mx.array_equal(position_ids[1], position_ids[2]).item()
+    )
+
+
 def _rank_two_text_position_ids(
     position_ids: Optional[mx.array],
     length: int,
@@ -3035,7 +3054,6 @@ class BatchQSAKVCache:
                 self._index_position_ids = None
                 self._index_capacity_managed = False
             return trimmed
-        self.index_offset = new_offset
         self._cut_index_width(trimmed)
         return trimmed
 
@@ -5019,20 +5037,23 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and causal_mask
             and position_embeddings is None
             and not target_verify
+            and (
+                position_ids is None
+                or (
+                    position_ids.ndim == 2
+                    and tuple(position_ids.shape) == (1, 1)
+                )
+                or (
+                    isinstance(cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache))
+                    and position_ids.ndim == 3
+                    and tuple(position_ids.shape) == (3, 1, 1)
+                )
+            )
         ):
             return False
         width = self._singleton_text_cache_width(cache)
         if width is None:
             return False
-        if not _rank_two_text_position_ids(position_ids, 1) and not (
-            self._is_q8_batch_qsa_cache(cache)
-            and self._batch_one_text_position_ids(position_ids, 1)
-        ):
-            return False
-
-        # A restored/foreign cache without aligned auxiliary indexer state must
-        # stay on the official path.  The gathered arm cannot safely discover
-        # that mismatch after it has appended the new main K/V row.
         if width:
             if not cache.indexer_aligned_with(width):
                 return False
@@ -5296,30 +5317,29 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and x.shape[0] == 1
             and causal_mask
             and position_embeddings is None
+            and (
+                _rank_two_text_position_ids(position_ids, x.shape[1])
+                or (
+                    isinstance(cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache))
+                    and position_ids is not None
+                    and position_ids.ndim == 3
+                    and tuple(position_ids.shape) == (3, 1, x.shape[1])
+                )
+            )
         ):
             return False
         width = self._singleton_text_cache_width(cache)
         if width is None:
             return False
         length = x.shape[1]
-        if not (
-            _rank_two_text_position_ids(position_ids, length)
-            or (
-                type(cache) in (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)
-                and position_ids is not None
-                and position_ids.ndim == 3
-                and tuple(position_ids.shape) == (3, 1, length)
-            )
-        ):
-            return False
         if width:
             if not cache.indexer_aligned_with(width):
                 return False
-        if type(cache) is QSAQuantizedKVCache:
-            return True
-        if type(cache) is BatchQSAQuantizedKVCache:
-            return (width + 1) // self.indexer.compress_ratio > self.indexer.block_topk
-        return width + length > self.indexer.token_budget
+        return (
+            True
+            if isinstance(cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache))
+            else width + length > self.indexer.token_budget
+        )
 
     def _row_exact_gathered_verify(
         self,
@@ -5365,7 +5385,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         ratio = self.indexer.compress_ratio
         quantized_cache = isinstance(
             cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)
-        )
+        ) and not getattr(cache, "_bf16_resident", False)
         kv_group_size = cache.group_size if quantized_cache else None
         kv_bits = cache.bits if quantized_cache else None
         grouped_scores = None
@@ -5376,11 +5396,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 index_queries, bank, self.indexer.head_dim
             )
 
-        quantized_cache = isinstance(
-            cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)
-        ) and not getattr(cache, "_bf16_resident", False)
-        kv_group_size = cache.group_size if quantized_cache else None
-        kv_bits = cache.bits if quantized_cache else None
         outputs = []
         for row in range(length):
             key_tokens = past_len + row + 1
