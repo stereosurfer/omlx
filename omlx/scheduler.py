@@ -11361,6 +11361,11 @@ class Scheduler:
                 logger.debug(f"Failed to build ModelCacheConfig: {e}")
 
         inactive_loop_range = self._inactive_loop_slot_range(raw_cache)
+        if not (
+            isinstance(inactive_loop_range, tuple)
+            and len(inactive_loop_range) == 2
+        ):
+            inactive_loop_range = None
 
         extracted = []
         for layer_idx, layer_cache in enumerate(raw_cache):
