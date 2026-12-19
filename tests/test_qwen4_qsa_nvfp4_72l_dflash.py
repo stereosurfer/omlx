@@ -319,3 +319,71 @@ def test_row_exact_gathered_verify_bf16_resident_nvfp4_cache(monkeypatch):
     max_abs = float(mx.max(mx.abs(out_ver.astype(mx.float32) - ref.astype(mx.float32))).item())
     assert max_abs < 1e-2, f"_bf16_resident row-exact verify vs serial decode max_abs={max_abs}"
 
+
+def test_inflight_store_and_live_prefix_respect_loop_passes_namespace(
+    mock_model, mock_tokenizer
+):
+    import concurrent.futures
+
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import _InflightStoreInfo
+
+    scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+    scheduler.config.paged_cache_block_size = 8192
+    scheduler._detect_boundary_snapshot_need = lambda: True
+    scheduler._get_model_loop_adapter = lambda: SimpleNamespace(num_passes=3)
+
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    scheduler._inflight_store_futures["store-t1"] = fut
+    scheduler._inflight_store_info["store-t1"] = _InflightStoreInfo(
+        tokens=list(range(284)),
+        extra_keys=("loop_passes:1",),
+        extra_key_token_start=None,
+        extra_key_ranges=None,
+    )
+
+    waiter_t1 = Request(
+        request_id="wait-t1",
+        prompt="t1",
+        prompt_token_ids=list(range(291)),
+        sampling_params=SamplingParams(loop_passes=1),
+    )
+    waiter_t3 = Request(
+        request_id="wait-t3",
+        prompt="t3",
+        prompt_token_ids=list(range(291)),
+        sampling_params=SamplingParams(loop_passes=3),
+    )
+
+    match_t1 = scheduler._find_relevant_inflight_store(waiter_t1)
+    assert match_t1 is not None
+    assert match_t1[0] == "store-t1"
+    assert match_t1[1] is fut
+    assert scheduler._find_relevant_inflight_store(waiter_t3) is None
+
+    # Also verify _live_prefix_len respects loop_passes namespace.
+    scheduler._prefix_cache_for = lambda _req: object()
+    scheduler._abort_keeps_cache = lambda _req: True
+    producer_t1 = Request(
+        request_id="prod-t1",
+        prompt="p1",
+        prompt_token_ids=list(range(17000)),
+        sampling_params=SamplingParams(loop_passes=1),
+    )
+    producer_t1.prefix_published_tokens = 0
+    producer_t1.cached_tokens = 0
+    waiter_long_t1 = Request(
+        request_id="wl-t1",
+        prompt="w1",
+        prompt_token_ids=list(range(17000)),
+        sampling_params=SamplingParams(loop_passes=1),
+    )
+    waiter_long_t3 = Request(
+        request_id="wl-t3",
+        prompt="w3",
+        prompt_token_ids=list(range(17000)),
+        sampling_params=SamplingParams(loop_passes=3),
+    )
+    assert scheduler._live_prefix_len(waiter_long_t1, producer_t1) >= 8192
+    assert scheduler._live_prefix_len(waiter_long_t3, producer_t1) == 0
+

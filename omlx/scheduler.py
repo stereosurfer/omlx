@@ -11831,7 +11831,7 @@ class Scheduler:
                 "unreused_common_prefix_tokens": 0,
             }
             return
-        keys = _cache_keys(request)
+        keys = self._request_cache_keys(request)
         best_id, best_seq, best_p = None, None, -1
         for ref_id, seq, seq_keys in list(self._cache_probe_seqs):
             p = self._common_key_prefix_len(
@@ -11937,7 +11937,7 @@ class Scheduler:
             return None
 
         prompt = request.prompt_token_ids or []
-        keys = _cache_keys(request)
+        keys = self._request_cache_keys(request)
 
         best_rid: str | None = None
         best_future: concurrent.futures.Future | None = None
@@ -12084,8 +12084,8 @@ class Scheduler:
             return 0
         common = self._common_key_prefix_len(
             self._common_prefix_len(prompt, source),
-            _cache_keys(waiter),
-            _cache_keys(producer),
+            self._request_cache_keys(waiter),
+            self._request_cache_keys(producer),
         )
         target = min(common, len(source) - 1)
         restorable = self._restorable_prefix_len(len(prompt), target, len(source), 0)
@@ -12434,6 +12434,9 @@ class Scheduler:
         if ek is not None and start is not None and start > 0:
             return None, None, [(0, tag), (start, tag + tuple(ek))]
         return tag + tuple(ek or ()), None, None
+
+    def _request_cache_keys(self, request: Request) -> _CacheKeys:
+        return _CacheKeys(*self._prefix_cache_key_args(request))
 
     def _stamp_loop_cd_thinking(
         self, prompt_cache: list[Any] | None, request: Request
@@ -16387,7 +16390,7 @@ class Scheduler:
                                     (
                                         request.request_id,
                                         array("i", token_sequence_to_store),
-                                        _cache_keys(request),
+                                        self._request_cache_keys(request),
                                     )
                                 )
                                 with self._phase_timer("store_cache_main_collect"):
