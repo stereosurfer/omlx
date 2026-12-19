@@ -1047,11 +1047,20 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         return n
 
     def _omlx_clone_prefix(self, length):
-        keys, values, index_keys, positions = self.state
-        clone = type(self)()
+        if self.is_compact_fp8_indexer:
+            return None
+        keys, values, index_keys, positions = self.state[:4]
+        clone = (
+            type(self)()
+            if type(self) is not QSAKVCache
+            else QSAKVCache(indexer_kv_dtype=self.indexer_kv_dtype)
+        )
+        clone._loop_cd_thinking = getattr(self, "_loop_cd_thinking", None)
+        clone._loop_passes = getattr(self, "_loop_passes", None)
+        clone._loop_pass_index = getattr(self, "_loop_pass_index", None)
         clone.state = (
-            keys[..., :length, :] + 0,
-            values[..., :length, :] + 0,
+            keys[..., :length, :] + 0 if keys is not None else None,
+            values[..., :length, :] + 0 if values is not None else None,
             index_keys[:, :length] + 0 if index_keys is not None else None,
             positions[..., :length] + 0 if positions is not None else None,
         )
@@ -4036,11 +4045,40 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
         return n
 
     def _omlx_clone_prefix(self, length):
-        keys, values, index_keys, positions = self.state
-        clone = type(self)(group_size=self.group_size, bits=self.bits)
+        if self.is_compact_fp8_indexer:
+            return None
+        keys, values, index_keys, positions = self.state[:4]
+        cls = _qsa_quantized_cache_class(self.mode, self.indexer_kv_dtype)
+        eff_min_ctx = getattr(self, "_nvfp4_min_ctx", 0)
+        if cls is QSAQuantizedKVCache:
+            clone = QSAQuantizedKVCache(
+                self.group_size,
+                self.bits,
+                mode=self.mode,
+                indexer_kv_dtype=self.indexer_kv_dtype,
+                min_ctx=eff_min_ctx,
+            )
+        else:
+            clone = cls(min_ctx=eff_min_ctx)
+        clone._bf16_resident = bool(getattr(self, "_bf16_resident", False))
+        clone._loop_cd_thinking = getattr(self, "_loop_cd_thinking", None)
+        clone._loop_passes = getattr(self, "_loop_passes", None)
+        clone._loop_pass_index = getattr(self, "_loop_pass_index", None)
         clone.state = (
-            None if keys is None else tuple(p[..., :length, :] + 0 for p in keys),
-            None if values is None else tuple(p[..., :length, :] + 0 for p in values),
+            None
+            if keys is None
+            else (
+                keys[..., :length, :] + 0
+                if not _is_quantized_kv(keys)
+                else tuple(p[..., :length, :] + 0 for p in keys)
+            ),
+            None
+            if values is None
+            else (
+                values[..., :length, :] + 0
+                if not _is_quantized_kv(values)
+                else tuple(p[..., :length, :] + 0 for p in values)
+            ),
             index_keys[:, :length] + 0 if index_keys is not None else None,
             positions[..., :length] + 0 if positions is not None else None,
         )
