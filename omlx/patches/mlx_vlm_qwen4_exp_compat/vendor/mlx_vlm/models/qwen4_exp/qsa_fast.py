@@ -1566,6 +1566,8 @@ def _is_quantized_kv(kv) -> bool:
         isinstance(kv, (tuple, list))
         and len(kv) in (2, 3)
         and all(isinstance(part, mx.array) for part in kv)
+        and kv[0].dtype == mx.uint32
+        and all(part.dtype != mx.uint32 for part in kv[1:])
     )
 
 

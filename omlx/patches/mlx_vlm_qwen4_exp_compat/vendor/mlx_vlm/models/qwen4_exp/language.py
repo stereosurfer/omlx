@@ -1481,7 +1481,12 @@ class BatchQSAKVCache:
         return True
 
     def _extend_independent(self, other, width):
-        if type(self) is not BatchQSAKVCache or not _separate_kv_width(width):
+        if (
+            type(self) is not BatchQSAKVCache
+            or self.is_compact_fp8_indexer
+            or other.is_compact_fp8_indexer
+            or not _separate_kv_width(width)
+        ):
             return False
         sources, lengths = [], []
         for cache in (self, other):
@@ -1950,7 +1955,6 @@ class BatchQSAKVCache:
         end = start + length
         if (
             not self._index_capacity_managed
-            or cached_positions.shape[:-1] != self._index_position_ids.shape[:-1]
             or end > int(self._index_keys.shape[1])
         ):
             capacity = _ladder_capacity(end, self.index_step)
@@ -9504,7 +9508,7 @@ class Qwen4ExpModel(nn.Module):
         lora_scope: Optional[tuple[str, int, bool]] = None,
         layer_offset: int = 0,
         capture: Optional[set[int]] = None,
-        draft_capture: bool = False,
+        draft_capture: str | bool | None = None,
         captured_by_id: Optional[dict[int, Any]] = None,
         skip_first_draft_capture: bool = False,
     ):
@@ -9517,10 +9521,10 @@ class Qwen4ExpModel(nn.Module):
         lin_cache = next(
             (c for layer, c in zip(layers, caches) if layer.is_linear), None
         )
-        fa_mask = (
-            _create_qwen3_5_attention_mask(h, fa_cache)
+        fa_masks = (
+            {type(fa_cache): _create_qwen3_5_attention_mask(h, fa_cache)}
             if fa_cache is not None
-            else None
+            else {}
         )
         ssm_mask = (
             q35_language._create_qwen3_5_ssm_mask(h, lin_cache)
@@ -9529,13 +9533,15 @@ class Qwen4ExpModel(nn.Module):
         )
         if ssm_mask_override is not None:
             ssm_mask = ssm_mask_override
+        attn_input_capture = draft_capture in (True, "attention_input")
+        stream_mean_capture = draft_capture == "stream_mean"
         write = None
         for index, (layer, layer_cache) in enumerate(zip(layers, caches)):
             phys_idx = layer_offset + index
             attn_sink = (
                 []
                 if (
-                    draft_capture
+                    attn_input_capture
                     and captured_by_id is not None
                     and capture
                     and not (skip_first_draft_capture and index == 0)
@@ -9543,13 +9549,16 @@ class Qwen4ExpModel(nn.Module):
                 )
                 else None
             )
-            layer_mask = (
-                ssm_mask
-                if layer.is_linear
-                else self._full_attention_mask_for_layer(
-                    h, fa_cache, fa_mask, layer_cache
+            if layer.is_linear:
+                layer_mask = ssm_mask
+            else:
+                if type(layer_cache) not in fa_masks:
+                    fa_masks[type(layer_cache)] = _create_qwen3_5_attention_mask(
+                        h, layer_cache
+                    )
+                layer_mask = self._full_attention_mask_for_layer(
+                    h, fa_cache, fa_masks[type(layer_cache)], layer_cache
                 )
-            )
             token = _LOOP_LORA_SCOPE.set(lora_scope)
             try:
                 h = layer(
@@ -9575,6 +9584,16 @@ class Qwen4ExpModel(nn.Module):
             ):
                 mx.async_eval(h, *(write or ()))
             if (
+                stream_mean_capture
+                and captured_by_id is not None
+                and capture
+                and phys_idx in capture
+            ):
+                completed = h if write is None else _hc_write(h, *write)
+                captured_by_id[phys_idx] = completed.reshape(
+                    *completed.shape[:-1], self.args.hc_count, -1
+                ).mean(axis=-2)
+            elif (
                 not draft_capture
                 and captured_by_id is not None
                 and capture
@@ -9836,13 +9855,11 @@ class Qwen4ExpModel(nn.Module):
                 raise ValueError(
                     f"capture_layer_id {lid} out of range for {n_phys} physical layers"
                 )
-        draft_capture = False
-        if capture and self.args.model_type == "qwen4_moe_text":
+        draft_capture = None
+        if capture and self.args.model_type in _DRAFT_FEATURES:
             owner = getattr(self, "_omlx_mtp_prime_host", None)
-            draft_capture = (
-                owner is not None
-                and getattr(owner(), "_omlx_drafter", None) is not None
-            )
+            if owner is not None and getattr(owner(), "_omlx_drafter", None) is not None:
+                draft_capture = _DRAFT_FEATURES[self.args.model_type]
         captured_by_id: Optional[dict[int, Any]] = (
             {} if (hidden_sink is not None and capture) else None
         )

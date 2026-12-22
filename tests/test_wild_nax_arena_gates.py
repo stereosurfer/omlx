@@ -81,10 +81,11 @@ def test_unified_routes_and_verify_hygiene(monkeypatch):
     K, N = 2048, 8192
 
     assert vq._verify_route(6, K, N, 8, 64, bf16) in (None, "vk")
+    # v0.8.8 (#6083) routes 6..16 rows matching stock_qmv_nax to None on NAX GPUs.
     for m in (7, 8, 9, 16):
-        assert vq._verify_route(m, K, N, 8, 64, bf16) == "skinny", m
-    assert vq._verify_route(8, K, 248320, 6, 64, bf16) == "sg8"
-    assert vq._verify_route(10, K, N, 4, 64, bf16) == "skinny"
+        assert vq._verify_route(m, K, N, 8, 64, bf16) is None, m
+    assert vq._verify_route(8, K, 248320, 6, 64, bf16) is None
+    assert vq._verify_route(10, K, N, 4, 64, bf16) is None
     assert vq.skinny_eligible(24, K, N, 8, 128, bf16) is True
     assert bdq._route(8, K, N, 8, 64, bf16) is None
 

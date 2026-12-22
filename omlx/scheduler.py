@@ -5109,8 +5109,10 @@ class Scheduler:
             self, prompt_cache, n_tokens - 1, request.request_id
         )
         Scheduler._prepare_affine_prefill_cache(self, prompt_cache)
-        self._stamp_loop_cd_thinking(prompt_cache, request)
-        self._stamp_loop_passes(prompt_cache, request)
+        if callable(getattr(self, "_stamp_loop_cd_thinking", None)):
+            self._stamp_loop_cd_thinking(prompt_cache, request)
+        if callable(getattr(self, "_stamp_loop_passes", None)):
+            self._stamp_loop_passes(prompt_cache, request)
 
         # Clear stale mRoPE position state for text-only requests.
         if vlm_embeds is None and hasattr(self.model, "clear_vlm_position_state"):
@@ -7594,8 +7596,10 @@ class Scheduler:
             self, prompt_cache, len(tokens) - 1, request.request_id
         )
         Scheduler._prepare_affine_prefill_cache(self, prompt_cache)
-        self._stamp_loop_cd_thinking(prompt_cache, request)
-        self._stamp_loop_passes(prompt_cache, request)
+        if callable(getattr(self, "_stamp_loop_cd_thinking", None)):
+            self._stamp_loop_cd_thinking(prompt_cache, request)
+        if callable(getattr(self, "_stamp_loop_passes", None)):
+            self._stamp_loop_passes(prompt_cache, request)
 
         block_size = self.config.paged_cache_block_size
         boundary_enabled = (
