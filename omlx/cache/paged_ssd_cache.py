@@ -47,6 +47,8 @@ from .pooling_delta import (
     POOLING_CACHE_DELTA_FORMAT_VERSION,
 )
 from .safetensors_nocache import (
+    IS_DARWIN,
+    PAGE_SIZE,
     RawSafetensorsPayload,
     UnsupportedSafetensorsDtypeError,
     load_safetensors_nocache,
@@ -4189,6 +4191,15 @@ class PagedSSDCacheManager(CacheManager):
             except (TypeError, ValueError):
                 metadata_json_len = 1024
             header_overhead = metadata_json_len + 256 + 128 * len(tensors_raw)
+            if (
+                nocache_write_enabled()
+                and IS_DARWIN
+                and PAGE_SIZE >= 8
+                and PAGE_SIZE % 8 == 0
+            ):
+                header_overhead = (
+                    (header_overhead + PAGE_SIZE - 1) // PAGE_SIZE
+                ) * PAGE_SIZE
             estimated_size = (
                 sum(len(raw) for raw, _, _ in tensors_raw.values()) + header_overhead
             )

@@ -551,7 +551,7 @@ class _QSAIndexerCache:
     @property
     def _indexer_state(self):
         keys = self.index_keys
-        if self._pooled_index_keys is not None:
+        if keys is not None and self._pooled_index_keys is not None:
             keys = mx.depends(keys, self._pooled_index_keys)
         return keys, self.index_position_ids
 
@@ -751,9 +751,7 @@ class _QSAIndexerCache:
         ):
             # Adopt a restored SSD block bank without wiping historical blocks.
             self._pooled_index_ratio = compress_ratio
-            self._pooled_index_tag = (
-                None if cache_tag is None else weakref.ref(cache_tag)
-            )
+            self._pooled_index_tag = _tag_ref(cache_tag)
         elif (
             self._pooled_index_ratio != compress_ratio
             or not same_tag
@@ -766,9 +764,7 @@ class _QSAIndexerCache:
                 )
             self._invalidate_pooled_indexer()
             self._pooled_index_ratio = compress_ratio
-            self._pooled_index_tag = (
-                None if cache_tag is None else weakref.ref(cache_tag)
-            )
+            self._pooled_index_tag = _tag_ref(cache_tag)
 
         start_block = self._pooled_index_offset
         if start_block < complete_blocks:
@@ -904,14 +900,15 @@ class _QSAIndexerCache:
         """Copy batch row ``idx``'s indexer state (BF16 or compact FP8) into ``target``."""
         if not self.is_compact_fp8_indexer:
             if self.index_keys is not None:
-                index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
+                rows = self.index_keys.shape[0]
+                index_keys = own_row(self.index_keys[idx : idx + 1], rows)
                 if self.index_position_ids.ndim == 3:
-                    index_position_ids = mx.contiguous(
-                        self.index_position_ids[:, idx : idx + 1]
+                    index_position_ids = own_row(
+                        self.index_position_ids[:, idx : idx + 1], rows
                     )
                 else:
-                    index_position_ids = mx.contiguous(
-                        self.index_position_ids[idx : idx + 1]
+                    index_position_ids = own_row(
+                        self.index_position_ids[idx : idx + 1], rows
                     )
                 target._restore_indexer_state(index_keys, index_position_ids)
             return
@@ -1270,6 +1267,16 @@ class QSAFP8IndexKVCache(QSAKVCache):
         super().__init__(indexer_kv_dtype="fp8")
 
 
+def _tag_ref(tag: Any):
+    """Hold weak-referenceable indexer tags weakly so cache deepcopy stays cheap."""
+    if tag is None or isinstance(tag, weakref.ReferenceType):
+        return tag
+    try:
+        return weakref.ref(tag)
+    except TypeError:
+        return tag
+
+
 class _BatchPooledBank:
     """Completed QSA blocks of every row of a batch, each row anchored at its
     first real token: ``keys[i, j]`` pools row ``i``'s tokens ``ratio * j`` to
@@ -1289,14 +1296,15 @@ class _BatchPooledBank:
         self.blocks = [0] * rows
         self.tokens = [0] * rows
         self.ratio = ratio
-        self.tag = None if tag is None else weakref.ref(tag)
+        self.tag = _tag_ref(tag)
 
     def owned_by(self, rows: int, ratio: int, tag: Any) -> bool:
-        return (
-            len(self.blocks) == rows
-            and self.ratio == ratio
-            and (self.tag is None if tag is None else self.tag is not None and self.tag() is tag)
-        )
+        if len(self.blocks) != rows or self.ratio != ratio:
+            return False
+        if tag is None:
+            return self.tag is None
+        cur = self.tag() if isinstance(self.tag, weakref.ReferenceType) else self.tag
+        return cur is tag
 
     def drop_tail(self, row: int, tokens: int) -> None:
         """Row ``row`` lost its last ``tokens`` tokens; keep only intact blocks."""
@@ -2688,6 +2696,9 @@ class BatchQSAKVCache:
             else QSAKVCache
         )
 
+    def _new_row_cache(self):
+        return self._singleton_cls()()
+
     def extract(self, idx):
         self.realign_tails()
         cache = self._singleton_cls()()
@@ -2770,12 +2781,32 @@ class BatchQSAKVCache:
                 )
                 cache._pooled_index_offset = n_blk
                 cache._pooled_index_ratio = bank.ratio
-                cache._pooled_index_tag = None if bank.tag is None else bank.tag()
+                cache._pooled_index_tag = bank.tag
         return cache
 
     def to_singleton(self):
+        if (
+            self._independent is not None
+            or self.empty()
+            or self.is_compact_fp8_indexer
+            or getattr(self, "_bf16_resident", False)
+        ):
+            return self.extract(0)
         kv = self._kv
         cache = self._new_row_cache()
+        flags = getattr(self, "_loop_cd_thinking", None)
+        if flags is not None and len(flags) > 0:
+            cache._loop_cd_thinking = flags[0]
+        passes = getattr(self, "_loop_passes", None)
+        if passes is not None and len(passes) > 0:
+            cache._loop_passes = passes[0]
+        req_pass = getattr(self, "_loop_pass_index", None)
+        if req_pass is not None:
+            cache._loop_pass_index = req_pass
+            if cache._loop_passes is not None and int(cache._loop_passes) < int(
+                req_pass
+            ):
+                return cache
         cache.keys, cache.values, cache.offset = kv.keys, kv.values, self._idx
         if type(self) is BatchQSAKVCache and kv._rows is not None:
             cache.keys, cache.values = cache.state[:2]
@@ -2985,14 +3016,18 @@ class BatchQSAKVCache:
             else None
         )
         if pooled_ref is not None:
+            def _unwrap_tag(t):
+                return t() if isinstance(t, weakref.ReferenceType) else t
+
             ratio = pooled_ref._pooled_index_ratio
             tag = pooled_ref._pooled_index_tag
+            tag_obj = _unwrap_tag(tag)
             if all(
                 (
                     getattr(r, "_pooled_index_keys", None) is None
                     or (
                         r._pooled_index_ratio == ratio
-                        and r._pooled_index_tag is tag
+                        and _unwrap_tag(r._pooled_index_tag) is tag_obj
                     )
                 )
                 for r in rows
@@ -3436,8 +3471,7 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
             return
         super().extend(other)
 
-    def extract(self, idx):
-        self.realign_tails()
+    def _new_row_cache(self):
         singleton_cls = _qsa_quantized_cache_class(self.mode, self.indexer_kv_dtype)
         eff_min_ctx = getattr(self, "_nvfp4_min_ctx", 0)
         if singleton_cls is QSAQuantizedKVCache:
@@ -3453,6 +3487,11 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
         cache._bf16_resident = bool(getattr(self, "_bf16_resident", False))
         if getattr(self, "_bound_indexer_box", None) is not None:
             cache._bound_indexer_box = self._bound_indexer_box
+        return cache
+
+    def extract(self, idx):
+        self.realign_tails()
+        cache = self._new_row_cache()
         flags = getattr(self, "_loop_cd_thinking", None)
         if flags is not None:
             batch_size = len(flags)
@@ -6243,7 +6282,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     selected_values = _gather_dequant_affine_kv_rows(
                         values, flat_tokens, out_dtype=queries.dtype
                     )
-                elif _is_nvfp4_gs16_kv(keys):
+                elif _is_nvfp4_gs16_kv(
+                    keys,
+                    batch=batch,
+                    kv_heads=int(keys[0].shape[1]),
+                    head_dim=int(queries.shape[-1]),
+                ):
                     flat_tokens = tokens.reshape(batch, length * selected)
                     selected_keys = _gather_dequant_quantized_kv_rows(
                         keys, flat_tokens, out_dtype=queries.dtype
@@ -10314,7 +10358,7 @@ class Qwen4ExpModel(nn.Module):
                         block, layer_cache
                     )
                 layer_mask = self._full_attention_mask_for_layer(
-                    hidden_states, fa_cache, fa_masks[type(layer_cache)], layer_cache
+                    block, fa_cache, fa_masks[type(layer_cache)], layer_cache
                 )
             hidden_states = layer(
                 hidden_states,

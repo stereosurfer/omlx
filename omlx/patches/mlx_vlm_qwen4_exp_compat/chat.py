@@ -3,6 +3,8 @@ from types import MethodType
 
 from mlx_vlm.tools.parsers import qwen3_coder
 
+from omlx.exceptions import InvalidRequestError
+
 from ..ernie5_5.processing import TokenizedPrompt
 
 _TURN_END = "<|im_end|>\n"
@@ -19,7 +21,9 @@ def install_segment_chat(processor, tokenizer=None) -> None:
         if processor is not None and processor is not target_tokenizer:
             processor.apply_chat_template = raw_render
         return
-    render = type(target_tokenizer).apply_chat_template
+    render = getattr(type(target_tokenizer), "apply_chat_template", None)
+    if render is None:
+        raw_instance_render = raw_render
 
     from omlx.adapter.qwen4 import is_qwen4_native_tokenizer, render_qwen4_prompt
 
@@ -29,6 +33,11 @@ def install_segment_chat(processor, tokenizer=None) -> None:
         partial = (
             continue_final_message and messages and messages[-1]["role"] == "assistant"
         )
+        if continue_final_message and not partial:
+            raise InvalidRequestError(
+                "This model cannot continue a partial assistant message.",
+                field="messages",
+            )
         if partial:
             kwargs["add_generation_prompt"] = False
         if is_qwen4_native_tokenizer(tokenizer):
@@ -57,6 +66,21 @@ def install_segment_chat(processor, tokenizer=None) -> None:
                     }
                 return token_ids
             return TokenizedPrompt(rendered_text, token_ids)
+
+        if render is None:
+            if raw_instance_render is None:
+                raise ValueError("Tokenizer does not expose apply_chat_template")
+            token_ids = raw_instance_render(
+                messages, tokenize=True, return_dict=False, **kwargs
+            )
+            if partial:
+                token_ids = token_ids[: -len(tokenizer.encode(_TURN_END))]
+            if tokenize:
+                return token_ids
+            text = raw_instance_render(messages, tokenize=False, **kwargs)
+            if partial:
+                text = text.removesuffix(_TURN_END)
+            return TokenizedPrompt(text, token_ids)
 
         token_ids = render(
             tokenizer, messages, tokenize=True, return_dict=False, **kwargs

@@ -4259,8 +4259,11 @@ class TestInlineLRUUnlinks:
             mgr.close()
 
     def test_rewriting_a_block_does_not_evict_for_the_copy_it_replaces(
-        self, tmp_path, mx
+        self, tmp_path, mx, monkeypatch
     ):
+        # 16 KiB F_NOCACHE header padding swamps the 4 KB vs 8 KB
+        # num_layers=1/2 ratio assumed by total_size * 16 // 15 < 3 * size(2L).
+        monkeypatch.setenv("OMLX_SSD_NOCACHE_WRITE", "0")
         mgr = PagedSSDCacheManager(
             cache_dir=tmp_path / "rewrite",
             max_size_bytes=1 << 30,

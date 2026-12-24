@@ -39,7 +39,7 @@ class TestRouteBSoftCloseAndLoopDetection:
         proc = ThinkingBudgetProcessor(
             think_end_token_ids=[THINK_END],
             budget=100,
-            think_start_token_id=THINK_START,
+            think_start_token_ids=[THINK_START],
             leading_token_ids=[LEAD],
             soft_prompt_token_ids=SOFT_IDS,
             soft_grace_tokens=10,
@@ -83,7 +83,7 @@ class TestRouteBSoftCloseAndLoopDetection:
         proc = ThinkingBudgetProcessor(
             think_end_token_ids=[THINK_END],
             budget=30,
-            think_start_token_id=THINK_START,
+            think_start_token_ids=[THINK_START],
             soft_prompt_token_ids=SOFT_IDS,
             soft_grace_tokens=5,
         )
@@ -112,7 +112,7 @@ class TestRouteBSoftCloseAndLoopDetection:
         proc = ThinkingBudgetProcessor(
             think_end_token_ids=[THINK_END],
             budget=5000,
-            think_start_token_id=THINK_START,
+            think_start_token_ids=[THINK_START],
             soft_prompt_token_ids=SOFT_IDS,
             soft_grace_tokens=64,
             loop_ngram_size=6,
