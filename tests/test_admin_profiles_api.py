@@ -653,6 +653,20 @@ def test_all_model_settings_fields_classified():
     )
 
 
+def test_all_profile_fields_accepted_by_model_settings_request():
+    from omlx.model_profiles import (
+        MODEL_SPECIFIC_PROFILE_FIELDS,
+        UNIVERSAL_PROFILE_FIELDS,
+    )
+
+    profile_fields = set(UNIVERSAL_PROFILE_FIELDS) | set(MODEL_SPECIFIC_PROFILE_FIELDS)
+    request_fields = set(admin_routes.ModelSettingsRequest.model_fields)
+    missing = sorted(profile_fields - request_fields)
+    assert not missing, (
+        f"Profile field(s) missing from ModelSettingsRequest: {missing}"
+    )
+
+
 class TestTemplateRoutes:
     def test_list_empty(self, client):
         c, _ = client
@@ -2314,3 +2328,86 @@ def test_model_alias_rejects_directory_name_in_other_case(client):
 
     assert r.status_code == 400
     assert "conflicts with model directory name 'model-a'" in r.json()["detail"]
+
+
+def test_profile_and_template_routes_accept_loop_and_thinking_convergence_fields(
+    client,
+):
+    c, mgr = client
+    all_ten = {
+        "loop_passes": 1,
+        "loop_non_thinking_passes": 1,
+        "loop_cd_omega": 0.15,
+        "loop_cd_ref": "first",
+        "thinking_soft_close": True,
+        "thinking_soft_prompt": "wrap up",
+        "thinking_soft_grace_tokens": 384,
+        "thinking_loop_ngram_size": 8,
+        "thinking_loop_max_repeats": 4,
+        "thinking_presence_penalty": 0.5,
+    }
+    universal_six = {k: v for k, v in all_ten.items() if k.startswith("thinking_")}
+
+    # Profile POST and PUT accept and persist all 10 fields.
+    r_create = c.post(
+        "/admin/api/models/model-a/profiles",
+        json={
+            "name": "q4-loop",
+            "display_name": "Q4 Loop",
+            "settings": all_ten,
+        },
+    )
+    assert r_create.status_code == 200, r_create.text
+    for k, v in all_ten.items():
+        assert r_create.json()["profile"]["settings"][k] == v
+
+    updated_ten = {**all_ten, "loop_passes": 3, "loop_cd_ref": "prev"}
+    r_put_prof = c.put(
+        "/admin/api/models/model-a/profiles/q4-loop",
+        json={"settings": updated_ten},
+    )
+    assert r_put_prof.status_code == 200, r_put_prof.text
+    stored_prof = mgr.get_profile("model-a", "q4-loop")["settings"]
+    for k, v in updated_ten.items():
+        assert stored_prof[k] == v
+
+    # Model settings PUT accepts and persists all 10 fields.
+    r_put_settings = c.put(
+        "/admin/api/models/model-a/settings",
+        json=all_ten,
+    )
+    assert r_put_settings.status_code == 200, r_put_settings.text
+    stored = mgr.get_settings("model-a")
+    for k, v in all_ten.items():
+        assert getattr(stored, k) == v
+
+    # Invalid / out-of-range / bool values are rejected with 422.
+    for bad_payload in (
+        {"loop_passes": 0},
+        {"loop_passes": 17},
+        {"loop_non_thinking_passes": 0},
+        {"loop_cd_omega": 5.0},
+        {"loop_cd_omega": -0.1},
+        {"loop_cd_ref": "last"},
+        {"thinking_soft_grace_tokens": 0},
+        {"thinking_loop_ngram_size": -1},
+        {"thinking_loop_max_repeats": 1},
+        {"thinking_presence_penalty": 3.0},
+        {"loop_passes": True},
+        {"thinking_presence_penalty": False},
+    ):
+        r_bad = c.put("/admin/api/models/model-a/settings", json=bad_payload)
+        assert r_bad.status_code == 422, f"{bad_payload} -> {r_bad.status_code} {r_bad.text}"
+
+    # Profile template POST accepts the 6 universal thinking_* fields.
+    r_tpl = c.post(
+        "/admin/api/profile-templates",
+        json={
+            "name": "think-tpl",
+            "display_name": "Think Template",
+            "settings": universal_six,
+        },
+    )
+    assert r_tpl.status_code == 200, r_tpl.text
+    for k, v in universal_six.items():
+        assert r_tpl.json()["template"]["settings"][k] == v

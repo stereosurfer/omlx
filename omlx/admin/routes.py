@@ -502,6 +502,12 @@ class ModelSettingsRequest(BaseModel):
     prefill_helper_layers: int | None = None
     thinking_budget_enabled: bool | None = None
     thinking_budget_tokens: int | None = None
+    thinking_soft_close: bool | None = None
+    thinking_soft_prompt: str | None = None
+    thinking_soft_grace_tokens: int | None = None
+    thinking_loop_ngram_size: int | None = None
+    thinking_loop_max_repeats: int | None = None
+    thinking_presence_penalty: float | None = None
     gpu_power_limit_w: int | None = None
     mtp_adaptive_max_depth: int | None = None
     # Fixed Lightning MTP draft depth (None = adaptive).
@@ -565,6 +571,10 @@ class ModelSettingsRequest(BaseModel):
     lora_adapter: str | None = None
     loopcd_enabled: bool | None = None
     loopcd_skip_thinking: bool | None = None
+    loop_cd_omega: float | None = None
+    loop_cd_ref: str | None = None
+    loop_passes: int | None = None
+    loop_non_thinking_passes: int | None = None
     reasoning_parser: str | None = None
     guided_grammar_enabled: bool | None = None
     guided_grammar: str | None = None
@@ -638,6 +648,80 @@ class ModelSettingsRequest(BaseModel):
         # whole-payload save, including saves that never touch the draft
         # (#4217).
         return value or None
+
+    @field_validator(
+        "loop_cd_omega",
+        "loop_passes",
+        "loop_non_thinking_passes",
+        "thinking_soft_grace_tokens",
+        "thinking_loop_ngram_size",
+        "thinking_loop_max_repeats",
+        "thinking_presence_penalty",
+        mode="before",
+    )
+    @classmethod
+    def reject_bool_for_numeric_loop_or_thinking(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Boolean is not valid for numeric setting")
+        return value
+
+    @field_validator("loop_cd_omega")
+    @classmethod
+    def validate_loop_cd_omega(cls, value: float | None) -> float | None:
+        if value is not None and (not math.isfinite(value) or not 0.0 <= value <= 4.0):
+            raise ValueError("loop_cd_omega must be a finite number in [0.0, 4.0]")
+        return value
+
+    @field_validator("loop_cd_ref")
+    @classmethod
+    def validate_loop_cd_ref(cls, value: str | None) -> str | None:
+        if value in (None, ""):
+            return None
+        if value not in ("first", "prev"):
+            raise ValueError("loop_cd_ref must be 'first' or 'prev'")
+        return value
+
+    @field_validator("loop_passes", "loop_non_thinking_passes")
+    @classmethod
+    def validate_loop_passes(cls, value: int | None) -> int | None:
+        if value is not None and not 1 <= value <= 16:
+            raise ValueError("loop pass count must be an integer in [1, 16]")
+        return value
+
+    @field_validator("thinking_soft_prompt")
+    @classmethod
+    def validate_thinking_soft_prompt(cls, value: str | None) -> str | None:
+        return value or None
+
+    @field_validator("thinking_soft_grace_tokens")
+    @classmethod
+    def validate_thinking_soft_grace_tokens(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
+            raise ValueError("thinking_soft_grace_tokens must be an integer >= 1")
+        return value
+
+    @field_validator("thinking_loop_ngram_size")
+    @classmethod
+    def validate_thinking_loop_ngram_size(cls, value: int | None) -> int | None:
+        if value is not None and value < 0:
+            raise ValueError("thinking_loop_ngram_size must be an integer >= 0")
+        return value
+
+    @field_validator("thinking_loop_max_repeats")
+    @classmethod
+    def validate_thinking_loop_max_repeats(cls, value: int | None) -> int | None:
+        if value is not None and value < 2:
+            raise ValueError("thinking_loop_max_repeats must be an integer >= 2")
+        return value
+
+    @field_validator("thinking_presence_penalty")
+    @classmethod
+    def validate_thinking_presence_penalty(cls, value: float | None) -> float | None:
+        if value is not None and (not math.isfinite(value) or not 0.0 <= value <= 2.0):
+            raise ValueError(
+                "thinking_presence_penalty must be a finite number in [0.0, 2.0]"
+            )
+        return value
 
 
 def _normalize_profile_settings(
@@ -3489,6 +3573,30 @@ async def update_model_settings(
             if request.thinking_budget_tokens and request.thinking_budget_tokens > 0
             else None
         )
+    if "thinking_soft_close" in sent:
+        current_settings.thinking_soft_close = bool(request.thinking_soft_close)
+    if "thinking_soft_prompt" in sent:
+        current_settings.thinking_soft_prompt = request.thinking_soft_prompt or None
+    if "thinking_soft_grace_tokens" in sent:
+        current_settings.thinking_soft_grace_tokens = request.thinking_soft_grace_tokens
+    if "thinking_loop_ngram_size" in sent:
+        current_settings.thinking_loop_ngram_size = (
+            0
+            if request.thinking_loop_ngram_size is None
+            else int(request.thinking_loop_ngram_size)
+        )
+    if "thinking_loop_max_repeats" in sent:
+        current_settings.thinking_loop_max_repeats = (
+            3
+            if request.thinking_loop_max_repeats is None
+            else int(request.thinking_loop_max_repeats)
+        )
+    if "thinking_presence_penalty" in sent:
+        current_settings.thinking_presence_penalty = (
+            0.0
+            if request.thinking_presence_penalty is None
+            else float(request.thinking_presence_penalty)
+        )
     if "gpu_power_limit_w" in sent:
         current_settings.gpu_power_limit_w = request.gpu_power_limit_w
     for name in ("mtp_adaptive_max_depth", "mtp_fixed_depth"):
@@ -3864,6 +3972,14 @@ async def update_model_settings(
         )
     if "loopcd_skip_thinking" in sent:
         current_settings.loopcd_skip_thinking = bool(request.loopcd_skip_thinking)
+    if "loop_cd_omega" in sent:
+        current_settings.loop_cd_omega = request.loop_cd_omega
+    if "loop_cd_ref" in sent:
+        current_settings.loop_cd_ref = request.loop_cd_ref or None
+    if "loop_passes" in sent:
+        current_settings.loop_passes = request.loop_passes
+    if "loop_non_thinking_passes" in sent:
+        current_settings.loop_non_thinking_passes = request.loop_non_thinking_passes
     touched = set(sent)
     if "lora_adapter" in sent:
         new_adapter = None if is_diffusion_model else request.lora_adapter or None
