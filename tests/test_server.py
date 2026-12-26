@@ -947,6 +947,80 @@ class TestExceptionHandlers:
         body = json.loads(response.body.decode())
         assert body["detail"][0]["loc"][-1] == "base_url"
 
+    def test_non_api_validation_error_with_non_finite_float_returns_422(self):
+        """NaN/Infinity inputs on non-/v1/ routes must 422 with valid JSON, not 500.
+
+        Python's json.loads accepts NaN/Infinity by default, and Pydantic v2
+        echoes the rejected float in ``errors()[i]["input"]``. Without a
+        custom float encoder, Starlette's JSONResponse(allow_nan=False) raised
+        ValueError("Out of range float values are not JSON compliant").
+        """
+        import json
+
+        from fastapi import FastAPI
+        from fastapi.exceptions import RequestValidationError
+        from fastapi.testclient import TestClient
+
+        from omlx.admin.routes import ModelSettingsRequest
+        from omlx.server import validation_exception_handler
+
+        # Direct handler test: nested non-finite floats encode to strings while
+        # finite floats stay numeric.
+        request = SimpleNamespace(
+            method="PUT",
+            url=SimpleNamespace(path="/admin/api/models/x/settings"),
+        )
+        synthetic_errors = [
+            {
+                "type": "value_error",
+                "loc": ("body", "loop_cd_omega"),
+                "msg": "must be a finite number",
+                "input": {
+                    "bad": [float("nan"), float("inf"), float("-inf")],
+                    "ok": 0.25,
+                },
+            }
+        ]
+        direct_resp = asyncio.run(
+            validation_exception_handler(
+                request, RequestValidationError(synthetic_errors)
+            )
+        )
+        assert direct_resp.status_code == 422
+        direct_body = json.loads(direct_resp.body.decode())
+        assert direct_body["detail"][0]["input"]["bad"] == ["nan", "inf", "-inf"]
+        assert direct_body["detail"][0]["input"]["ok"] == 0.25
+
+        # End-to-end HTTP test through FastAPI + validation_exception_handler.
+        mini_app = FastAPI()
+        mini_app.add_exception_handler(
+            RequestValidationError, validation_exception_handler
+        )
+
+        @mini_app.put("/admin/api/models/{model_id}/settings")
+        async def _put_settings(model_id: str, payload: ModelSettingsRequest):
+            return {"ok": True}
+
+        tc = TestClient(mini_app, raise_server_exceptions=True)
+        for raw_json, expected_field, expected_token in (
+            (b'{"loop_cd_omega": NaN}', "loop_cd_omega", "nan"),
+            (b'{"loop_cd_omega": Infinity}', "loop_cd_omega", "inf"),
+            (
+                b'{"thinking_presence_penalty": -Infinity}',
+                "thinking_presence_penalty",
+                "-inf",
+            ),
+        ):
+            r = tc.put(
+                "/admin/api/models/model-a/settings",
+                content=raw_json,
+                headers={"Content-Type": "application/json"},
+            )
+            assert r.status_code == 422, r.text
+            payload = r.json()
+            assert payload["detail"][0]["loc"][-1] == expected_field
+            assert payload["detail"][0]["input"] == expected_token
+
 
 class TestModelFallback:
     """Tests for model fallback to default when requested model not found."""

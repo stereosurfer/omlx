@@ -2480,8 +2480,9 @@ def test_profile_and_template_routes_accept_loop_and_thinking_convergence_fields
     assert cleared.loop_cd_ref is None
     assert cleared.thinking_soft_prompt is None
 
-    # NaN / Infinity are rejected by ModelSettingsRequest (note: Starlette's
-    # default JSONResponse cannot echo raw non-finite floats in 422 bodies).
+    # NaN / Infinity are rejected by ModelSettingsRequest (the bare FastAPI app
+    # in this fixture omits omlx.server.validation_exception_handler; HTTP 422
+    # encoding for non-finite floats is verified end-to-end in tests/test_server.py).
     from pydantic import ValidationError
 
     for bad_num in (

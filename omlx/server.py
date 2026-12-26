@@ -1085,6 +1085,11 @@ async def starlette_http_exception_handler(
     )
 
 
+def _encode_non_finite_float(value: float):
+    """Encode NaN/Infinity as strings so JSONResponse never raises ValueError."""
+    return str(value) if not math.isfinite(value) else value
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(
     request: FastAPIRequest, exc: RequestValidationError
@@ -1109,7 +1114,12 @@ async def validation_exception_handler(
         param = errors[0].get("loc", [None])[-1] if errors else None
         content = _error_body_for(request, detail_str, status_code, param=param)
     else:
-        content = {"detail": jsonable_encoder(exc.errors())}
+        content = {
+            "detail": jsonable_encoder(
+                exc.errors(),
+                custom_encoder={float: _encode_non_finite_float},
+            )
+        }
     return JSONResponse(status_code=status_code, content=content)
 
 
