@@ -820,9 +820,16 @@ class _QSAIndexerCache:
             self._pooled_index_offset = complete_blocks
 
         if self.is_compact_fp8_indexer and self._index_keys is not None:
+            max_keep_blocks = complete_blocks - self._compact_tail_blocks
+            spec_floor = getattr(self, "_speculative_compact_floor", None)
+            if spec_floor is not None:
+                max_keep_blocks = min(
+                    max_keep_blocks,
+                    max(0, int(spec_floor)) // compress_ratio,
+                )
             keep_from = max(
                 tail_start,
-                (complete_blocks - self._compact_tail_blocks) * compress_ratio,
+                max_keep_blocks * compress_ratio,
             )
             if keep_from > tail_start:
                 rel_keep = keep_from - tail_start
@@ -2085,9 +2092,21 @@ class BatchQSAKVCache:
             and self._index_keys is not None
             and not getattr(self, "_pending_right_padding", None)
         ):
+            spec_floor = getattr(self, "_speculative_compact_floor", None)
             min_keep = min(
                 paddings[r]
-                + max(0, (bank.blocks[r] - self._compact_tail_blocks) * compress_ratio)
+                + max(
+                    0,
+                    (
+                        min(
+                            bank.blocks[r] - self._compact_tail_blocks,
+                            max(0, int(spec_floor) - paddings[r]) // compress_ratio,
+                        )
+                        if spec_floor is not None
+                        else bank.blocks[r] - self._compact_tail_blocks
+                    ),
+                )
+                * compress_ratio
                 for r in range(batch)
             )
             if min_keep > tail_start:
@@ -10685,8 +10704,17 @@ class LanguageModel(Qwen3_5LanguageModel):
                 else (cache or [])
             )
             transaction = start_speculative_cache(spec_caches, inputs.shape[1])
+            compact_floor_caches = []
+            for c in spec_caches:
+                if c is not None and getattr(c, "is_compact_fp8_indexer", False):
+                    floor_val = getattr(c, "index_offset", None)
+                    if floor_val is None:
+                        floor_val = getattr(c, "_index_offset", 0)
+                    c._speculative_compact_floor = int(floor_val)
+                    compact_floor_caches.append(c)
         else:
             transaction = None
+            compact_floor_caches = ()
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None
         lp_token = (
             _REQUEST_LOOP_PASSES.set(loop_passes) if loop_passes is not None else None
@@ -10706,6 +10734,8 @@ class LanguageModel(Qwen3_5LanguageModel):
                 self._discard_ple_snapshots(cache or [])
             raise
         finally:
+            for c in compact_floor_caches:
+                c._speculative_compact_floor = None
             if lp_token is not None:
                 _REQUEST_LOOP_PASSES.reset(lp_token)
             if step is not None:

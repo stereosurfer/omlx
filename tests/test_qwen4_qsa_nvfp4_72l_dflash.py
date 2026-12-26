@@ -387,3 +387,151 @@ def test_inflight_store_and_live_prefix_respect_loop_passes_namespace(
     assert scheduler._live_prefix_len(waiter_long_t1, producer_t1) >= 8192
     assert scheduler._live_prefix_len(waiter_long_t3, producer_t1) == 0
 
+
+@pytest.mark.parametrize("start_offset", [256, 259])
+@pytest.mark.parametrize("window,accept", [(64, 5), (256, 37), (512, 0)])
+def test_compact_fp8_indexer_wide_copy_speculative_rollback_singleton_and_batch(
+    start_offset, window, accept
+):
+    norm, rope = _dummy_indexer_ops()
+    reject = window - accept
+    expected_len = start_offset + accept
+
+    # Singleton QSANVFP4KVCache path.
+    cache = QSANVFP4KVCache()
+    assert cache.is_compact_fp8_indexer is True
+    k0 = mx.random.normal((1, 2, start_offset, 256), dtype=mx.bfloat16)
+    v0 = mx.random.normal((1, 2, start_offset, 256), dtype=mx.bfloat16)
+    ik0 = mx.random.normal((1, start_offset, 128), dtype=mx.bfloat16)
+    pos0 = mx.arange(start_offset, dtype=mx.int32)[None, :]
+    cache.update_and_fetch(k0, v0)
+    cache.update_indexer(ik0, pos0)
+    mx.eval(cache.pooled_indexer_keys(4, norm, rope, cache_tag="idx"))
+
+    pre_offset = cache._index_offset
+    assert pre_offset == start_offset
+    cache._speculative_compact_floor = pre_offset
+    try:
+        kw = mx.random.normal((1, 2, window, 256), dtype=mx.bfloat16)
+        vw = mx.random.normal((1, 2, window, 256), dtype=mx.bfloat16)
+        ikw = mx.random.normal((1, window, 128), dtype=mx.bfloat16)
+        posw = mx.arange(start_offset, start_offset + window, dtype=mx.int32)[None, :]
+        cache.update_and_fetch(kw, vw)
+        cache.update_indexer(ikw, posw)
+        mx.eval(cache.pooled_indexer_keys(4, norm, rope, cache_tag="idx"))
+    finally:
+        cache._speculative_compact_floor = None
+
+    assert cache.trim(reject) == reject
+    assert cache.offset == expected_len
+    assert cache.indexer_aligned_with(expected_len)
+
+    # Subsequent non-speculative step compacts index_keys back to <= 19.
+    k1 = mx.random.normal((1, 2, 1, 256), dtype=mx.bfloat16)
+    v1 = mx.random.normal((1, 2, 1, 256), dtype=mx.bfloat16)
+    ik1 = mx.random.normal((1, 1, 128), dtype=mx.bfloat16)
+    pos1 = mx.array([[expected_len]], dtype=mx.int32)
+    cache.update_and_fetch(k1, v1)
+    cache.update_indexer(ik1, pos1)
+    mx.eval(cache.pooled_indexer_keys(4, norm, rope, cache_tag="idx"))
+    assert cache.index_keys.shape[1] <= 19
+
+    # BatchQSAQuantizedKVCache path (via QSANVFP4KVCache.merge([cache_b])).
+    cache_b = QSANVFP4KVCache()
+    cache_b.update_and_fetch(k0, v0)
+    cache_b.update_indexer(ik0, pos0)
+    mx.eval(cache_b.pooled_indexer_keys(4, norm, rope, cache_tag="idx"))
+    merged = QSANVFP4KVCache.merge([cache_b])
+    assert merged.is_compact_fp8_indexer is True
+    pre_batch_offset = merged.index_offset
+    assert pre_batch_offset == start_offset
+
+    # Seed bank before speculative step.
+    mx.eval(merged.pooled_indexer_rows([0], 4, norm, rope, cache_tag="idx"))
+    merged._speculative_compact_floor = pre_batch_offset
+    try:
+        merged.update_and_fetch(kw, vw)
+        merged.update_indexer(ikw, posw)
+        mx.eval(merged.pooled_indexer_rows([0], 4, norm, rope, cache_tag="idx"))
+    finally:
+        merged._speculative_compact_floor = None
+
+    assert merged.trim(reject) == reject
+    assert merged.offset == expected_len
+    assert merged.indexer_aligned_with(expected_len)
+
+    merged.update_and_fetch(k1, v1)
+    merged.update_indexer(ik1, pos1)
+    mx.eval(merged.pooled_indexer_rows([0], 4, norm, rope, cache_tag="idx"))
+    assert merged.index_keys.shape[1] <= 19
+
+
+def test_reconcile_mtp_to_standard_preserves_loop_passes_and_avoids_empty_qsa_block_mismatch(
+    monkeypatch,
+):
+    import omlx.patches.mlx_lm_mtp.batch_generator as bg
+    from omlx.cache.type_handlers import Qwen4QSANVFP4KVCacheHandler
+
+    norm, rope = _dummy_indexer_ops()
+
+    def _mk_cache():
+        c1 = QSANVFP4KVCache()
+        c2 = QSANVFP4KVCache()
+        c2._loop_pass_index = 2
+        return [c1, c2]
+
+    old_cache = _mk_cache()
+    for c in old_cache:
+        c._loop_passes = 1
+        c._loop_cd_thinking = True
+
+    fresh_cache = _mk_cache()
+    assert all(getattr(c, "_loop_passes", None) is None for c in fresh_cache)
+    assert all(getattr(c, "_loop_cd_thinking", None) is None for c in fresh_cache)
+
+    monkeypatch.setattr(bg, "_rebuild_singleton_cache", lambda _model: fresh_cache)
+
+    def _fake_model(tokens, cache=None):
+        assert all(getattr(c, "_loop_passes", None) == 1 for c in cache)
+        assert all(getattr(c, "_loop_cd_thinking", None) is True for c in cache)
+        n = int(tokens.shape[1])
+        c0 = cache[0]
+        k = mx.random.normal((1, 2, n, 256), dtype=mx.bfloat16)
+        v = mx.random.normal((1, 2, n, 256), dtype=mx.bfloat16)
+        ik = mx.random.normal((1, n, 128), dtype=mx.bfloat16)
+        pos = mx.arange(c0.offset, c0.offset + n, dtype=mx.int32)[None, :]
+        c0.update_and_fetch(k, v)
+        c0.update_indexer(ik, pos)
+        mx.eval(c0.pooled_indexer_keys(4, norm, rope, cache_tag="idx"))
+        return mx.zeros((1, n, 32), dtype=mx.float32)
+
+    gen_batch = SimpleNamespace(
+        model=_fake_model,
+        prompt_cache=old_cache,
+        tokens=[[1, 2, 3, 4]],
+        prefill_step_size=512,
+        logits_processors=None,
+        _next_tokens=None,
+        _next_logprobs=None,
+        _token_context=[None],
+    )
+    state = SimpleNamespace(
+        uid="req-test",
+        queue=[(5, mx.zeros((32,), dtype=mx.float32), "draft")],
+    )
+
+    ok = bg._reconcile_mtp_to_standard(gen_batch, state)
+    assert ok is True
+    assert gen_batch.prompt_cache is fresh_cache
+    assert all(getattr(c, "_loop_passes", None) == 1 for c in gen_batch.prompt_cache)
+    assert all(
+        getattr(c, "_loop_cd_thinking", None) is True for c in gen_batch.prompt_cache
+    )
+
+    handler = Qwen4QSANVFP4KVCacheHandler()
+    pre_inactive = {"states": handler.serialize_state(old_cache[1])}
+    post_inactive = {"states": handler.serialize_state(gen_batch.prompt_cache[1])}
+    merged_inactive = handler.concatenate_states([pre_inactive, post_inactive])
+    assert all(x is None for x in merged_inactive["states"])
+
+

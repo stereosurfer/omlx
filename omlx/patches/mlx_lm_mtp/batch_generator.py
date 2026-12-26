@@ -1802,6 +1802,17 @@ def _reconcile_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
         new_cache = _rebuild_singleton_cache(gen_batch.model)
         if new_cache is None:
             return False
+        old_cache = getattr(gen_batch, "prompt_cache", None)
+        if old_cache is not None and len(old_cache) == len(new_cache):
+            for src_c, dst_c in zip(old_cache, new_cache):
+                for attr in ("_loop_passes", "_loop_cd_thinking"):
+                    val = getattr(src_c, attr, None)
+                    if val is not None:
+                        setattr(
+                            dst_c,
+                            attr,
+                            list(val) if isinstance(val, list) else val,
+                        )
         procs = _proc_list(gen_batch)
         _set_singleton_mrope_delta(gen_batch)
         tok_arr = _ensure_uint32(mx.array(list(tokens)))
@@ -5973,7 +5984,7 @@ def _chain_rollback(
             )
             return True
         except Exception as exc:
-            logger.debug("rollback_speculative_cache failed: %s", exc, exc_info=True)
+            logger.warning("rollback_speculative_cache failed: %s", exc)
             return False
     # VLM adapters keep the rollback hook on the inner language model.
     rollback = None
