@@ -1803,16 +1803,43 @@ def _reconcile_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
         if new_cache is None:
             return False
         old_cache = getattr(gen_batch, "prompt_cache", None)
-        if old_cache is not None and len(old_cache) == len(new_cache):
-            for src_c, dst_c in zip(old_cache, new_cache):
+        if isinstance(old_cache, (list, tuple)):
+            if len(old_cache) == len(new_cache):
+                for src_c, dst_c in zip(old_cache, new_cache):
+                    for attr in ("_loop_passes", "_loop_cd_thinking"):
+                        val = getattr(src_c, attr, None)
+                        if val is not None:
+                            setattr(
+                                dst_c,
+                                attr,
+                                list(val) if isinstance(val, list) else val,
+                            )
+            else:
+                logger.warning(
+                    "MTP reconcile cache length mismatch (old=%d new=%d); "
+                    "broadcasting loop metadata from carrier",
+                    len(old_cache),
+                    len(new_cache),
+                )
                 for attr in ("_loop_passes", "_loop_cd_thinking"):
-                    val = getattr(src_c, attr, None)
-                    if val is not None:
-                        setattr(
-                            dst_c,
-                            attr,
-                            list(val) if isinstance(val, list) else val,
-                        )
+                    carrier_val = next(
+                        (
+                            getattr(c, attr, None)
+                            for c in old_cache
+                            if c is not None and getattr(c, attr, None) is not None
+                        ),
+                        None,
+                    )
+                    if carrier_val is not None:
+                        for dst_c in new_cache:
+                            if dst_c is not None and hasattr(dst_c, attr):
+                                setattr(
+                                    dst_c,
+                                    attr,
+                                    list(carrier_val)
+                                    if isinstance(carrier_val, list)
+                                    else carrier_val,
+                                )
         procs = _proc_list(gen_batch)
         _set_singleton_mrope_delta(gen_batch)
         tok_arr = _ensure_uint32(mx.array(list(tokens)))
@@ -5984,7 +6011,11 @@ def _chain_rollback(
             )
             return True
         except Exception as exc:
-            logger.warning("rollback_speculative_cache failed: %s", exc)
+            logger.warning(
+                "rollback_speculative_cache failed: %s",
+                exc,
+                exc_info=logger.isEnabledFor(logging.DEBUG),
+            )
             return False
     # VLM adapters keep the rollback hook on the inner language model.
     rollback = None

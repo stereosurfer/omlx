@@ -426,6 +426,18 @@ def test_compact_fp8_indexer_wide_copy_speculative_rollback_singleton_and_batch(
     assert cache.offset == expected_len
     assert cache.indexer_aligned_with(expected_len)
 
+    # Numerical parity against a non-speculative reference cache over the accepted prefix.
+    ref_cache = QSANVFP4KVCache()
+    ref_cache.update_and_fetch(k0, v0)
+    ref_cache.update_indexer(ik0, pos0)
+    if accept > 0:
+        ref_cache.update_and_fetch(kw[:, :, :accept], vw[:, :, :accept])
+        ref_cache.update_indexer(ikw[:, :accept], posw[:, :accept])
+    ref_pooled = ref_cache.pooled_indexer_keys(4, norm, rope, cache_tag="idx")
+    got_pooled = cache.pooled_indexer_keys(4, norm, rope, cache_tag="idx")
+    mx.eval(ref_pooled, got_pooled)
+    assert mx.array_equal(got_pooled, ref_pooled).item()
+
     # Subsequent non-speculative step compacts index_keys back to <= 19.
     k1 = mx.random.normal((1, 2, 1, 256), dtype=mx.bfloat16)
     v1 = mx.random.normal((1, 2, 1, 256), dtype=mx.bfloat16)
@@ -534,4 +546,183 @@ def test_reconcile_mtp_to_standard_preserves_loop_passes_and_avoids_empty_qsa_bl
     merged_inactive = handler.concatenate_states([pre_inactive, post_inactive])
     assert all(x is None for x in merged_inactive["states"])
 
+
+def test_batch_compact_fp8_indexer_floor_respects_padding_and_ragged_tail(
+    monkeypatch,
+):
+    norm, rope = _dummy_indexer_ops()
+    c_long = QSANVFP4KVCache()
+    c_short = QSANVFP4KVCache()
+    k_long = mx.random.normal((1, 2, 128, 256), dtype=mx.bfloat16)
+    v_long = mx.random.normal((1, 2, 128, 256), dtype=mx.bfloat16)
+    ik_long = mx.random.normal((1, 128, 128), dtype=mx.bfloat16)
+    pos_long = mx.arange(128, dtype=mx.int32)[None, :]
+    c_long.update_and_fetch(k_long, v_long)
+    c_long.update_indexer(ik_long, pos_long)
+    mx.eval(c_long.pooled_indexer_keys(4, norm, rope, cache_tag="idx"))
+
+    # Shorter row gets left padding = 12 when merged with length-128 row.
+    k_short = mx.random.normal((1, 2, 116, 256), dtype=mx.bfloat16)
+    v_short = mx.random.normal((1, 2, 116, 256), dtype=mx.bfloat16)
+    ik_short = mx.random.normal((1, 116, 128), dtype=mx.bfloat16)
+    pos_short = mx.arange(116, dtype=mx.int32)[None, :]
+    c_short.update_and_fetch(k_short, v_short)
+    c_short.update_indexer(ik_short, pos_short)
+    mx.eval(c_short.pooled_indexer_keys(4, norm, rope, cache_tag="idx"))
+
+    merged = QSANVFP4KVCache.merge([c_long, c_short])
+    paddings = [0, 12]
+    pre_offset = merged.index_offset
+    assert pre_offset == 128
+    mx.eval(merged.pooled_indexer_rows(paddings, 4, norm, rope, cache_tag="idx"))
+
+    # Simulate an unfinalized ragged tail of 5 tokens on row 1 during pooled compaction.
+    # Expected row floors:
+    # row 0: 0 + ((128 - 0 - 0) // 4) * 4 = 128
+    # row 1: 12 + ((128 - 12 - 5) // 4) * 4 = 12 + 108 = 120
+    # (Without subtracting tails[1], row 1 floor would be 128 and evict tokens 120..127.)
+    expected_min_keep = 120
+    merged._speculative_compact_floor = pre_offset
+    try:
+        ikw = mx.random.normal((2, 64, 128), dtype=mx.bfloat16)
+        posw = mx.broadcast_to(
+            mx.arange(pre_offset, pre_offset + 64, dtype=mx.int32)[None, :], (2, 64)
+        )
+        merged.update_indexer(ikw, posw)
+        monkeypatch.setattr(merged, "ragged_tails", lambda: [0, 5])
+        mx.eval(merged.pooled_indexer_rows(paddings, 4, norm, rope, cache_tag="idx"))
+    finally:
+        merged._speculative_compact_floor = None
+
+    assert getattr(merged, "_raw_tail_start", 0) == expected_min_keep
+
+
+def test_language_model_speculative_floor_reentrant_and_clears_on_exception(
+    monkeypatch,
+):
+    dummy_lm = LanguageModel.__new__(LanguageModel)
+    dummy_lm.model = SimpleNamespace(loop=None)
+    dummy_lm._discard_ple_snapshots = lambda _caches: None
+
+    aborted = []
+
+    class _Tx:
+        def abort(self):
+            aborted.append(True)
+
+    monkeypatch.setattr(
+        q4_language, "start_speculative_cache", lambda _caches, _w: _Tx()
+    )
+
+    c = QSANVFP4KVCache()
+    c._index_offset = 200
+    seen_floors = []
+
+    def _fake_super(self, inputs, inputs_embeds, mask, cache, **kwargs):
+        seen_floors.append(getattr(cache[0], "_speculative_compact_floor", None))
+        return SimpleNamespace(hidden_states=[mx.zeros((1, 1, 4))])
+
+    monkeypatch.setattr(q4_language.Qwen3_5LanguageModel, "__call__", _fake_super)
+
+    # 1. Nested call preserves smaller outer floor (100) and restores it on exit.
+    c._speculative_compact_floor = 100
+    dummy_lm(
+        mx.zeros((1, 4), dtype=mx.int32),
+        cache=[c],
+        return_hidden=True,
+        mtp_capture=True,
+    )
+    assert seen_floors == [100]
+    assert c._speculative_compact_floor == 100
+
+    # 2. one_row_step does not touch _speculative_compact_floor.
+    c._speculative_compact_floor = None
+    seen_floors.clear()
+    dummy_lm(
+        mx.zeros((1, 1), dtype=mx.int32),
+        cache=[c],
+        return_hidden=True,
+        mtp_capture=True,
+    )
+    assert seen_floors == [None]
+    assert c._speculative_compact_floor is None
+
+    # 3. Exception inside super().__call__ aborts transaction and restores floor.
+    def _boom_super(self, inputs, inputs_embeds, mask, cache, **kwargs):
+        assert cache[0]._speculative_compact_floor == 200
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(q4_language.Qwen3_5LanguageModel, "__call__", _boom_super)
+    with pytest.raises(RuntimeError, match="boom"):
+        dummy_lm(
+            mx.zeros((1, 4), dtype=mx.int32),
+            cache=[c],
+            return_hidden=True,
+            mtp_capture=True,
+        )
+    assert aborted == [True]
+    assert c._speculative_compact_floor is None
+
+
+def test_reconcile_mtp_to_standard_batch_list_length_mismatch_and_non_sequence(
+    monkeypatch, caplog
+):
+    import logging
+
+    import omlx.patches.mlx_lm_mtp.batch_generator as bg
+
+    def _fake_model(tokens, cache=None):
+        return mx.zeros((1, int(tokens.shape[1]), 32), dtype=mx.float32)
+
+    def _make_gb(old_cache):
+        return SimpleNamespace(
+            model=_fake_model,
+            prompt_cache=old_cache,
+            tokens=[[1, 2, 3, 4]],
+            prefill_step_size=512,
+            logits_processors=None,
+            _next_tokens=None,
+            _next_logprobs=None,
+            _token_context=[None],
+        )
+
+    state = SimpleNamespace(
+        uid="req-reconcile",
+        queue=[(5, mx.zeros((32,), dtype=mx.float32), "draft")],
+    )
+
+    # (a) Equal length: list metadata is cloned, mutating old_cache does not affect new_cache.
+    old_eq = [QSANVFP4KVCache(), QSANVFP4KVCache()]
+    for c in old_eq:
+        c._loop_passes = [1]
+        c._loop_cd_thinking = [True]
+    fresh_eq = [QSANVFP4KVCache(), QSANVFP4KVCache()]
+    monkeypatch.setattr(bg, "_rebuild_singleton_cache", lambda _m: fresh_eq)
+    gb_eq = _make_gb(old_eq)
+    assert bg._reconcile_mtp_to_standard(gb_eq, state) is True
+    old_eq[0]._loop_passes.append(99)
+    old_eq[0]._loop_cd_thinking.append(False)
+    assert fresh_eq[0]._loop_passes == [1]
+    assert fresh_eq[0]._loop_cd_thinking == [True]
+
+    # (b) Length mismatch: logs warning and broadcasts carrier metadata to all new caches.
+    old_mm = [QSANVFP4KVCache(), QSANVFP4KVCache()]
+    old_mm[1]._loop_passes = [1]
+    old_mm[1]._loop_cd_thinking = [True]
+    fresh_mm = [QSANVFP4KVCache(), QSANVFP4KVCache(), QSANVFP4KVCache()]
+    monkeypatch.setattr(bg, "_rebuild_singleton_cache", lambda _m: fresh_mm)
+    gb_mm = _make_gb(old_mm)
+    with caplog.at_level(logging.WARNING):
+        assert bg._reconcile_mtp_to_standard(gb_mm, state) is True
+    assert any("length mismatch" in rec.message for rec in caplog.records)
+    assert all(c._loop_passes == [1] for c in fresh_mm)
+    assert all(c._loop_cd_thinking == [True] for c in fresh_mm)
+    old_mm[1]._loop_passes.append(7)
+    assert all(c._loop_passes == [1] for c in fresh_mm)
+
+    # (c) Non-sequence prompt_cache: does not raise TypeError and returns True.
+    fresh_ns = [QSANVFP4KVCache()]
+    monkeypatch.setattr(bg, "_rebuild_singleton_cache", lambda _m: fresh_ns)
+    gb_ns = _make_gb(object())
+    assert bg._reconcile_mtp_to_standard(gb_ns, state) is True
 

@@ -2100,7 +2100,8 @@ class BatchQSAKVCache:
                     (
                         min(
                             bank.blocks[r] - self._compact_tail_blocks,
-                            max(0, int(spec_floor) - paddings[r]) // compress_ratio,
+                            max(0, int(spec_floor) - paddings[r] - tails[r])
+                            // compress_ratio,
                         )
                         if spec_floor is not None
                         else bank.blocks[r] - self._compact_tail_blocks
@@ -10693,6 +10694,7 @@ class LanguageModel(Qwen3_5LanguageModel):
             and cache is not None
             and not any(getattr(c, "_speculation", None) is not None for c in cache)
         )
+        prev_floors = []
         if verify and not one_row_step:
             spec_caches = (
                 self.model._active_loop_caches(
@@ -10704,22 +10706,25 @@ class LanguageModel(Qwen3_5LanguageModel):
                 else (cache or [])
             )
             transaction = start_speculative_cache(spec_caches, inputs.shape[1])
-            compact_floor_caches = []
-            for c in spec_caches:
-                if c is not None and getattr(c, "is_compact_fp8_indexer", False):
-                    floor_val = getattr(c, "index_offset", None)
-                    if floor_val is None:
-                        floor_val = getattr(c, "_index_offset", 0)
-                    c._speculative_compact_floor = int(floor_val)
-                    compact_floor_caches.append(c)
         else:
+            spec_caches = ()
             transaction = None
-            compact_floor_caches = ()
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None
         lp_token = (
             _REQUEST_LOOP_PASSES.set(loop_passes) if loop_passes is not None else None
         )
         try:
+            for c in spec_caches:
+                if c is not None and getattr(c, "is_compact_fp8_indexer", False):
+                    floor_val = getattr(c, "index_offset", None)
+                    if floor_val is None:
+                        floor_val = getattr(c, "_index_offset", 0)
+                    new_floor = int(floor_val)
+                    prev = getattr(c, "_speculative_compact_floor", None)
+                    prev_floors.append((c, prev))
+                    c._speculative_compact_floor = (
+                        new_floor if prev is None else min(prev, new_floor)
+                    )
             with half_products.scope(0 if inputs is None else inputs.shape[-1]):
                 output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
             if observe:
@@ -10734,8 +10739,8 @@ class LanguageModel(Qwen3_5LanguageModel):
                 self._discard_ple_snapshots(cache or [])
             raise
         finally:
-            for c in compact_floor_caches:
-                c._speculative_compact_floor = None
+            for c, prev in reversed(prev_floors):
+                c._speculative_compact_floor = prev
             if lp_token is not None:
                 _REQUEST_LOOP_PASSES.reset(lp_token)
             if step is not None:

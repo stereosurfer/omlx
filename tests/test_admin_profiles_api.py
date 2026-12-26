@@ -2411,3 +2411,105 @@ def test_profile_and_template_routes_accept_loop_and_thinking_convergence_fields
     assert r_tpl.status_code == 200, r_tpl.text
     for k, v in universal_six.items():
         assert r_tpl.json()["template"]["settings"][k] == v
+
+    # Profile POST/PUT and template POST also reject invalid values with 422.
+    for bad in (
+        {"loop_passes": 0},
+        {"thinking_presence_penalty": 3.0},
+        {"loop_passes": True},
+    ):
+        assert (
+            c.post(
+                "/admin/api/models/model-a/profiles",
+                json={"name": "bad-p", "display_name": "Bad", "settings": bad},
+            ).status_code
+            == 422
+        )
+        assert (
+            c.put(
+                "/admin/api/models/model-a/profiles/q4-loop",
+                json={"settings": bad},
+            ).status_code
+            == 422
+        )
+    for bad_tpl in (
+        {"thinking_presence_penalty": 3.0},
+        {"thinking_loop_max_repeats": 1},
+        {"thinking_loop_ngram_size": False},
+    ):
+        assert (
+            c.post(
+                "/admin/api/profile-templates",
+                json={"name": "bad-tpl", "display_name": "Bad Tpl", "settings": bad_tpl},
+            ).status_code
+            == 422
+        )
+
+    # Template POST filters out model-specific loop_* fields while keeping thinking_*.
+    r_tpl_mix = c.post(
+        "/admin/api/profile-templates",
+        json={
+            "name": "mix-tpl",
+            "display_name": "Mix Template",
+            "settings": {**universal_six, "loop_passes": 3, "loop_cd_omega": 0.2},
+        },
+    )
+    assert r_tpl_mix.status_code == 200, r_tpl_mix.text
+    mix_st = r_tpl_mix.json()["template"]["settings"]
+    assert "loop_passes" not in mix_st
+    assert "loop_cd_omega" not in mix_st
+    for k, v in universal_six.items():
+        assert mix_st[k] == v
+
+    # Clear semantics (null / "") restore defaults on settings PUT.
+    r_clear = c.put(
+        "/admin/api/models/model-a/settings",
+        json={
+            "thinking_loop_ngram_size": None,
+            "thinking_loop_max_repeats": None,
+            "thinking_presence_penalty": None,
+            "loop_cd_ref": "",
+            "thinking_soft_prompt": "",
+        },
+    )
+    assert r_clear.status_code == 200, r_clear.text
+    cleared = mgr.get_settings("model-a")
+    assert cleared.thinking_loop_ngram_size == 0
+    assert cleared.thinking_loop_max_repeats == 3
+    assert cleared.thinking_presence_penalty == 0.0
+    assert cleared.loop_cd_ref is None
+    assert cleared.thinking_soft_prompt is None
+
+    # NaN / Infinity are rejected by ModelSettingsRequest (note: Starlette's
+    # default JSONResponse cannot echo raw non-finite floats in 422 bodies).
+    from pydantic import ValidationError
+
+    for bad_num in (
+        {"loop_cd_omega": float("nan")},
+        {"loop_cd_omega": float("inf")},
+        {"thinking_presence_penalty": float("nan")},
+        {"thinking_presence_penalty": float("inf")},
+    ):
+        with pytest.raises(ValidationError, match="finite number"):
+            admin_routes.ModelSettingsRequest.model_validate(bad_num)
+    r_float_int = c.put("/admin/api/models/model-a/settings", json={"loop_passes": 2.5})
+    assert r_float_int.status_code == 422
+
+    # Reverse wiring check: non-default values for all 10 fields persist via settings PUT.
+    non_defaults = {
+        "loop_passes": 3,
+        "loop_non_thinking_passes": 2,
+        "loop_cd_omega": 0.25,
+        "loop_cd_ref": "prev",
+        "thinking_soft_close": True,
+        "thinking_soft_prompt": "please finish",
+        "thinking_soft_grace_tokens": 256,
+        "thinking_loop_ngram_size": 12,
+        "thinking_loop_max_repeats": 5,
+        "thinking_presence_penalty": 0.75,
+    }
+    r_nd = c.put("/admin/api/models/model-a/settings", json=non_defaults)
+    assert r_nd.status_code == 200, r_nd.text
+    stored_nd = mgr.get_settings("model-a")
+    for k, v in non_defaults.items():
+        assert getattr(stored_nd, k) == v, f"{k} was not wired into update_model_settings"
